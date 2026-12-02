@@ -8,5 +8,11 @@ void main() {
 
     // Memastikan aplikasi berhasil ditampilkan
     expect(find.text('Re-Food'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(OnboardingScreen), findsOneWidget);
+    expect(find.text('Mulai sekarang'), findsOneWidget);
   });
 }

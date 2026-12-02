@@ -1,6 +1,10 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import '../../database/database_helper.dart';
+import '../../theme/app_theme.dart';
 import '../auth/login_screen.dart';
+import '../profile/profile_pages.dart';
 
 class AdminShell extends StatefulWidget {
   final Map<String, dynamic> user;
@@ -19,20 +23,15 @@ class AdminShell extends StatefulWidget {
 class _AdminShellState extends State<AdminShell> {
   int selectedIndex = 0;
 
-  late final List<Widget> pages;
+  int selectionVersion = 0;
 
-  @override
-  void initState() {
-    super.initState();
-
-    pages = [
-      AdminDashboardScreen(user: widget.user),
-      const AdminUsersScreen(),
-      const AdminFoodsScreen(),
-      const AdminOrdersScreen(),
-      const AdminDonationsScreen(),
-    ];
-  }
+  Widget get selectedPage => switch (selectedIndex) {
+        0 => AdminDashboardScreen(user: widget.user),
+        1 => const AdminUsersScreen(),
+        2 => const AdminFoodsScreen(),
+        3 => const AdminOrdersScreen(),
+        _ => const AdminDonationsScreen(),
+      };
 
   final List<NavigationDestination> destinations = const [
     NavigationDestination(
@@ -76,9 +75,9 @@ class _AdminShellState extends State<AdminShell> {
         ],
       ),
       body: SafeArea(
-        child: IndexedStack(
-          index: selectedIndex,
-          children: pages,
+        child: KeyedSubtree(
+          key: ValueKey(selectionVersion),
+          child: selectedPage,
         ),
       ),
       bottomNavigationBar: NavigationBar(
@@ -86,6 +85,7 @@ class _AdminShellState extends State<AdminShell> {
         onDestinationSelected: (index) {
           setState(() {
             selectedIndex = index;
+            selectionVersion++;
           });
         },
         destinations: destinations,
@@ -119,6 +119,19 @@ class _AdminShellState extends State<AdminShell> {
     );
 
     if (confirm != true || !mounted) return;
+
+    try {
+      await DatabaseHelper.instance.clearSession();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal keluar. Silakan coba lagi.')),
+      );
+      return;
+    }
+    if (!mounted) return;
+    AppPreferences.textScale.value = 1;
+    AppPreferences.rememberLogin.value = true;
 
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(
@@ -306,7 +319,7 @@ class AdminStatCard extends StatelessWidget {
               Icon(
                 icon,
                 size: 28,
-                color: Colors.green,
+                color: green,
               ),
               const SizedBox(height: 14),
               Text(
@@ -452,6 +465,46 @@ class _AdminFoodsScreenState extends State<AdminFoodsScreen> {
     }
   }
 
+  Future<void> deleteFood(Map<String, dynamic> food) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Hapus makanan?'),
+        content: Text(
+          '${food['name']} akan dihapus. Jika memiliki riwayat pesanan atau '
+          'donasi, makanan akan diarsipkan agar riwayat tetap tersimpan.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Batal'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Hapus', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await DatabaseHelper.instance.deleteFood((food['id'] as num).toInt());
+      await loadFoods();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content:
+              Text('Makanan dihapus atau diarsipkan jika memiliki riwayat.'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menghapus makanan: $e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -514,10 +567,9 @@ class _AdminFoodsScreenState extends State<AdminFoodsScreen> {
                                   children: [
                                     Row(
                                       children: [
-                                        const Icon(
-                                          Icons.restaurant,
-                                          size: 30,
-                                          color: Colors.green,
+                                        _AdminFoodImage(
+                                          source:
+                                              item['image']?.toString() ?? '',
                                         ),
                                         const SizedBox(width: 12),
                                         Expanded(
@@ -537,7 +589,15 @@ class _AdminFoodsScreenState extends State<AdminFoodsScreen> {
                                           },
                                           icon: const Icon(
                                             Icons.edit_outlined,
-                                            color: Colors.blue,
+                                            color: darkGreen,
+                                          ),
+                                        ),
+                                        IconButton(
+                                          tooltip: 'Hapus makanan',
+                                          onPressed: () => deleteFood(item),
+                                          icon: const Icon(
+                                            Icons.delete_outline,
+                                            color: Colors.red,
                                           ),
                                         ),
                                       ],
@@ -553,6 +613,9 @@ class _AdminFoodsScreenState extends State<AdminFoodsScreen> {
                                       'Harga: Rp ${price.toStringAsFixed(0)}',
                                     ),
                                     Text('Stok: $stock'),
+                                    Text(
+                                      'Kedaluwarsa: ${item['expiry_date'] ?? '-'}',
+                                    ),
                                     Text(
                                       'Lokasi: ${item['location'] ?? '-'}',
                                     ),
@@ -572,6 +635,49 @@ class _AdminFoodsScreenState extends State<AdminFoodsScreen> {
   }
 }
 
+class _AdminFoodImage extends StatelessWidget {
+  const _AdminFoodImage({required this.source});
+
+  final String source;
+
+  @override
+  Widget build(BuildContext context) {
+    const fallback = ColoredBox(
+      color: paleGreen,
+      child: Center(child: Icon(Icons.restaurant, color: green, size: 30)),
+    );
+    final value = source.trim();
+    Widget image = fallback;
+    if (value.startsWith('assets/')) {
+      image = Image.asset(
+        value,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallback,
+      );
+    } else if (value.isNotEmpty) {
+      try {
+        final data = value.startsWith('base64:')
+            ? value.substring('base64:'.length)
+            : value.startsWith('data:image/')
+                ? value.substring(value.indexOf(',') + 1)
+                : value;
+        image = Image.memory(
+          base64Decode(data),
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback,
+        );
+      } on FormatException {
+        image = fallback;
+      }
+    }
+    return SizedBox(
+      width: 56,
+      height: 56,
+      child: ClipRRect(borderRadius: BorderRadius.circular(8), child: image),
+    );
+  }
+}
+
 class FoodFormDialog extends StatefulWidget {
   final Map<String, dynamic>? food;
 
@@ -586,6 +692,7 @@ class FoodFormDialog extends StatefulWidget {
 
 class _FoodFormDialogState extends State<FoodFormDialog> {
   final formKey = GlobalKey<FormState>();
+  static const categories = ['Siap saji', 'Buah', 'Sayur', 'Roti', 'Donasi'];
 
   late TextEditingController nameController;
   late TextEditingController descriptionController;
@@ -601,6 +708,9 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
   String status = 'available';
 
   bool get isEditing => widget.food != null;
+  bool get isModerated => widget.food?['donation_status'] != null;
+  bool get moderationLocked =>
+      isModerated && widget.food!['donation_status'] != 'approved';
 
   @override
   void initState() {
@@ -636,8 +746,11 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
       text: food?['location']?.toString() ?? '',
     );
 
+    final savedExpiry = food?['expiry_date']?.toString() ?? '';
     expiryController = TextEditingController(
-      text: food?['expiry_date']?.toString() ?? '',
+      text: RegExp(r'^\d{4}-\d{2}-\d{2}(?:$|T| )').hasMatch(savedExpiry)
+          ? savedExpiry.substring(0, 10)
+          : savedExpiry,
     );
 
     stockController = TextEditingController(
@@ -650,7 +763,8 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
 
     final savedStatus = food?['status']?.toString();
 
-    if (['available', 'sold_out', 'unavailable'].contains(savedStatus)) {
+    if (['available', 'sold_out', 'unavailable', 'pending', 'archived']
+        .contains(savedStatus)) {
       status = savedStatus!;
     }
   }
@@ -704,10 +818,10 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
   void saveFood() {
     if (!formKey.currentState!.validate()) return;
 
-    final price = double.tryParse(priceController.text);
-    final stock = int.tryParse(stockController.text);
+    final price = double.tryParse(priceController.text.trim());
+    final stock = int.tryParse(stockController.text.trim());
 
-    if (price == null || price < 0) {
+    if (price == null || !price.isFinite || price < 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Harga tidak valid.')),
       );
@@ -723,7 +837,11 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
 
     final expiry = expiryController.text.trim();
 
-    if (expiry.isNotEmpty && DateTime.tryParse(expiry) == null) {
+    final expiryDate = DateTime.tryParse(expiry);
+    if (expiry.isNotEmpty &&
+        (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(expiry) ||
+            expiryDate == null ||
+            expiryDate.toIso8601String().substring(0, 10) != expiry)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Tanggal harus menggunakan format YYYY-MM-DD.'),
@@ -732,7 +850,20 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
       return;
     }
 
-    Navigator.pop(context, {
+    final now = DateTime.now();
+    if (status == 'available' &&
+        stock > 0 &&
+        expiryDate != null &&
+        expiryDate.isBefore(DateTime(now.year, now.month, now.day))) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Makanan tersedia tidak boleh sudah kedaluwarsa.'),
+        ),
+      );
+      return;
+    }
+
+    final result = <String, dynamic>{
       'name': nameController.text.trim(),
       'description': descriptionController.text.trim(),
       'category': categoryController.text.trim(),
@@ -743,8 +874,29 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
       'expiry_date': expiry.isEmpty ? null : expiry,
       'stock': stock,
       'image': imageController.text.trim(),
-      'status': status,
-    });
+      'status': status == 'available' && stock == 0 ? 'sold_out' : status,
+    };
+    if (isEditing) {
+      for (final entry in <String, TextEditingController>{
+        'description': descriptionController,
+        'seller': sellerController,
+        'distance': distanceController,
+        'location': locationController,
+        'image': imageController,
+      }.entries) {
+        if (widget.food![entry.key] == null &&
+            entry.value.text.trim().isEmpty) {
+          result[entry.key] = null;
+        }
+      }
+      final originalExpiry = widget.food!['expiry_date'];
+      if (expiry.isNotEmpty &&
+          originalExpiry != null &&
+          originalExpiry.toString().startsWith(expiry)) {
+        result['expiry_date'] = originalExpiry;
+      }
+    }
+    Navigator.pop(context, result);
   }
 
   @override
@@ -771,10 +923,29 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
                   descriptionController,
                   maxLines: 3,
                 ),
-                buildField(
-                  'Kategori',
-                  categoryController,
-                  required: true,
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: DropdownButtonFormField<String>(
+                    initialValue: categories.contains(categoryController.text)
+                        ? categoryController.text
+                        : null,
+                    decoration: const InputDecoration(
+                      labelText: 'Kategori',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: categories
+                        .map((category) => DropdownMenuItem(
+                              value: category,
+                              child: Text(category),
+                            ))
+                        .toList(),
+                    onChanged: (value) {
+                      categoryController.text = value ?? '';
+                    },
+                    validator: (value) => categories.contains(value)
+                        ? null
+                        : 'Pilih kategori makanan.',
+                  ),
                 ),
                 buildField(
                   'Harga',
@@ -801,6 +972,11 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
                   'Data gambar (opsional)',
                   imageController,
                 ),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: imageController,
+                  builder: (_, value, __) =>
+                      _AdminFoodImage(source: value.text),
+                ),
                 const SizedBox(height: 8),
                 DropdownButtonFormField<String>(
                   initialValue: status,
@@ -821,15 +997,32 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
                       value: 'unavailable',
                       child: Text('Tidak tersedia'),
                     ),
+                    DropdownMenuItem(
+                      value: 'pending',
+                      child: Text('Menunggu persetujuan'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'archived',
+                      child: Text('Diarsipkan'),
+                    ),
                   ],
-                  onChanged: (value) {
-                    if (value != null) {
-                      setState(() {
-                        status = value;
-                      });
-                    }
-                  },
+                  onChanged:
+                      moderationLocked || widget.food?['status'] == 'archived'
+                          ? null
+                          : (value) {
+                              if (value != null) {
+                                setState(() {
+                                  status = value;
+                                });
+                              }
+                            },
                 ),
+                if (moderationLocked)
+                  const Padding(
+                      padding: EdgeInsets.only(top: 12),
+                      child: Text(
+                        'Status donasi dikelola melalui tab Donasi. Edit makanan tidak mengubah persetujuan.',
+                      )),
               ],
             ),
           ),
@@ -859,29 +1052,7 @@ class AdminOrdersScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AdminDataPage(
-      title: 'Daftar Pesanan',
-      icon: Icons.receipt_long_outlined,
-      loadData: DatabaseHelper.instance.getAdminTransactions,
-      emptyMessage: 'Belum ada transaksi pemesanan.',
-      itemBuilder: (item) {
-        final total = (item['total_price'] as num?)?.toDouble() ?? 0;
-
-        return AdminDataCard(
-          icon: Icons.receipt_long,
-          title: item['food_name']?.toString() ?? 'Makanan tidak ditemukan',
-          subtitle: item['user_name']?.toString() ?? 'Pengguna tidak ditemukan',
-          details: [
-            'ID Pesanan: ${item['id']}',
-            'Email: ${item['user_email'] ?? '-'}',
-            'Jumlah: ${item['quantity'] ?? 0}',
-            'Total: Rp ${total.toStringAsFixed(0)}',
-            'Status: ${item['status'] ?? '-'}',
-            'Tanggal: ${item['created_at'] ?? '-'}',
-          ],
-        );
-      },
-    );
+    return const OrderHistoryPage(userId: 0, admin: true);
   }
 }
 
@@ -899,6 +1070,7 @@ class AdminDonationsScreen extends StatefulWidget {
 class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
   List<Map<String, dynamic>> donations = [];
   bool isLoading = true;
+  bool isProcessing = false;
 
   @override
   void initState() {
@@ -935,6 +1107,8 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
     Map<String, dynamic> donation,
     String status,
   ) async {
+    if (isProcessing) return;
+    setState(() => isProcessing = true);
     final isApproved = status == 'approved';
 
     final confirmed = await showDialog<bool>(
@@ -956,7 +1130,7 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
           ElevatedButton(
             onPressed: () => Navigator.pop(dialogContext, true),
             style: ElevatedButton.styleFrom(
-              backgroundColor: isApproved ? Colors.green : Colors.red,
+              backgroundColor: isApproved ? green : Colors.red,
               foregroundColor: Colors.white,
             ),
             child: Text(
@@ -967,7 +1141,11 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() => isProcessing = false);
+      return;
+    }
 
     try {
       await DatabaseHelper.instance.updateDonationStatus(
@@ -996,6 +1174,8 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
           content: Text('Gagal memproses donasi: $e'),
         ),
       );
+    } finally {
+      if (mounted) setState(() => isProcessing = false);
     }
   }
 
@@ -1058,7 +1238,7 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                             final statusColor = isPending
                                 ? Colors.orange
                                 : isApproved
-                                    ? Colors.green
+                                    ? green
                                     : Colors.red;
 
                             return Card(
@@ -1074,7 +1254,7 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                                       children: [
                                         const Icon(
                                           Icons.volunteer_activism,
-                                          color: Colors.green,
+                                          color: green,
                                           size: 30,
                                         ),
                                         const SizedBox(width: 12),
@@ -1121,8 +1301,8 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                                             vertical: 5,
                                           ),
                                           decoration: BoxDecoration(
-                                            color:
-                                                statusColor.withOpacity(0.12),
+                                            color: statusColor.withValues(
+                                                alpha: 0.12),
                                             borderRadius:
                                                 BorderRadius.circular(20),
                                           ),
@@ -1142,10 +1322,12 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                                         children: [
                                           Expanded(
                                             child: ElevatedButton.icon(
-                                              onPressed: () => processDonation(
-                                                item,
-                                                'approved',
-                                              ),
+                                              onPressed: isProcessing
+                                                  ? null
+                                                  : () => processDonation(
+                                                        item,
+                                                        'approved',
+                                                      ),
                                               icon: const Icon(
                                                 Icons.check,
                                               ),
@@ -1153,7 +1335,7 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                                                 'ACC',
                                               ),
                                               style: ElevatedButton.styleFrom(
-                                                backgroundColor: Colors.green,
+                                                backgroundColor: green,
                                                 foregroundColor: Colors.white,
                                               ),
                                             ),
@@ -1161,10 +1343,12 @@ class _AdminDonationsScreenState extends State<AdminDonationsScreen> {
                                           const SizedBox(width: 10),
                                           Expanded(
                                             child: ElevatedButton.icon(
-                                              onPressed: () => processDonation(
-                                                item,
-                                                'rejected',
-                                              ),
+                                              onPressed: isProcessing
+                                                  ? null
+                                                  : () => processDonation(
+                                                        item,
+                                                        'rejected',
+                                                      ),
                                               icon: const Icon(
                                                 Icons.close,
                                               ),
@@ -1274,7 +1458,7 @@ class _AdminDataPageState extends State<AdminDataPage> {
             children: [
               Row(
                 children: [
-                  Icon(widget.icon, size: 26, color: Colors.green),
+                  Icon(widget.icon, size: 26, color: green),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -1352,8 +1536,8 @@ class AdminDataCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 CircleAvatar(
-                  backgroundColor: Colors.green.withValues(alpha: 0.12),
-                  child: Icon(icon, color: Colors.green),
+                  backgroundColor: paleGreen,
+                  child: Icon(icon, color: green),
                 ),
                 const SizedBox(width: 12),
                 Expanded(

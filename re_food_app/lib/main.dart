@@ -10,6 +10,10 @@ import 'screens/auth/login_screen.dart';
 import 'screens/auth/register_screen.dart';
 import 'screens/admin/admin_shell.dart';
 import 'screens/auth/auth_widgets.dart';
+import 'screens/profile/profile_pages.dart';
+import 'screens/profile/local_activity_page.dart';
+import 'widgets/local_food_image.dart';
+export 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,15 +32,15 @@ Future<void> main() async {
     'SQLite Re-Food: ${isReady ? "BERHASIL" : "GAGAL"}',
   );
 
-  runApp(const ReFoodApp());
+  final session = await DatabaseHelper.instance.getSessionUser();
+  if (session != null) {
+    final settings =
+        await DatabaseHelper.instance.getUserSettings(session['id'] as int);
+    AppPreferences.textScale.value = (settings['text_scale'] as num).toDouble();
+    AppPreferences.rememberLogin.value = settings['remember_login'] == 1;
+  }
+  runApp(ReFoodApp(initialUser: session));
 }
-
-const Color green = Color(0xFF20B879);
-const Color darkGreen = Color(0xFF087A50);
-const Color paleGreen = Color(0xFFEAF8F0);
-const Color ink = Color(0xFF17352A);
-const Color muted = Color(0xFF7C8B83);
-const Color canvas = Color(0xFFF8FAF8);
 
 Widget getHomeByRole(Map<String, dynamic> user) {
   if (user['role'] == 'admin') {
@@ -50,44 +54,26 @@ Widget getHomeByRole(Map<String, dynamic> user) {
 }
 
 class ReFoodApp extends StatelessWidget {
-  const ReFoodApp({super.key});
+  final Map<String, dynamic>? initialUser;
+  const ReFoodApp({super.key, this.initialUser});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'Re-Food',
-      theme: ThemeData(
-        useMaterial3: true,
-        scaffoldBackgroundColor: canvas,
-        colorScheme: ColorScheme.fromSeed(seedColor: green),
-        fontFamily: 'Roboto',
-        appBarTheme: const AppBarTheme(
-          backgroundColor: canvas,
-          foregroundColor: ink,
-          elevation: 0,
-          centerTitle: false,
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: Colors.white,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide: const BorderSide(color: Color(0xFFE5ECE7)),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide: const BorderSide(color: Color(0xFFE5ECE7)),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide: const BorderSide(color: green, width: 1.5),
-          ),
+      theme: buildAppTheme(),
+      builder: (context, child) => ValueListenableBuilder<double>(
+        valueListenable: AppPreferences.textScale,
+        builder: (context, scale, _) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(scale)),
+          child: child!,
         ),
       ),
-      home: const SplashScreen(),
+      home: initialUser == null
+          ? const SplashScreen()
+          : getHomeByRole(initialUser!),
     );
   }
 }
@@ -102,6 +88,8 @@ class Food {
   final String description;
   final String category;
   final int stock;
+  final String location;
+  final String expiryDate;
 
   const Food({
     required this.id,
@@ -113,6 +101,8 @@ class Food {
     required this.description,
     required this.category,
     required this.stock,
+    this.location = '',
+    this.expiryDate = '',
   });
 
   String get price {
@@ -135,6 +125,8 @@ class Food {
       description: map['description']?.toString() ?? '',
       category: map['category']?.toString() ?? '',
       stock: map['stock'] as int? ?? 0,
+      location: map['location']?.toString() ?? '',
+      expiryDate: map['expiry_date']?.toString() ?? '',
     );
   }
 }
@@ -163,7 +155,7 @@ class _SplashScreenState extends State<SplashScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        backgroundColor: const Color(0xFF082B4A),
+        backgroundColor: darkGreen,
         body: Center(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
           Image.asset('assets/images/refood_logo.png',
@@ -189,63 +181,79 @@ class OnboardingScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
         body: SafeArea(
-            child: Padding(
-          padding: const EdgeInsets.all(24),
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Spacer(),
-            ClipRRect(
-                borderRadius: BorderRadius.circular(28),
-                child: Image.asset('assets/images/onboard.png',
-                    height: 340, width: double.infinity, fit: BoxFit.cover)),
-            const SizedBox(height: 30),
-            Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                decoration: BoxDecoration(
-                    color: paleGreen, borderRadius: BorderRadius.circular(30)),
-                child: const Text('GERAKAN PANGAN BERKELANJUTAN',
-                    style: TextStyle(
-                        color: darkGreen,
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold))),
-            const SizedBox(height: 18),
-            const Text('Makanan berlebih, manfaat lebih besar.',
-                style: TextStyle(
-                    fontSize: 27,
-                    height: 1.2,
-                    fontWeight: FontWeight.bold,
-                    color: ink)),
-            const SizedBox(height: 12),
-            const Text(
-                'Temukan makanan layak konsumsi dan hubungkan dengan orang yang membutuhkannya.',
-                style: TextStyle(color: muted, height: 1.5, fontSize: 14)),
-            const Spacer(),
-            PrimaryButton(
-              label: 'Mulai sekarang',
-              onPressed: () => go(
-                context,
-                RegisterScreen(
-                  onLoginSuccess: getHomeByRole,
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight:
+                      (constraints.maxHeight - 48).clamp(0.0, double.infinity),
+                ),
+                child: IntrinsicHeight(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Spacer(),
+                        ClipRRect(
+                            borderRadius: BorderRadius.circular(28),
+                            child: Image.asset('assets/images/onboard.png',
+                                height: 340,
+                                width: double.infinity,
+                                fit: BoxFit.cover)),
+                        const SizedBox(height: 30),
+                        Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 7),
+                            decoration: BoxDecoration(
+                                color: paleGreen,
+                                borderRadius: BorderRadius.circular(30)),
+                            child: const Text('GERAKAN PANGAN BERKELANJUTAN',
+                                style: TextStyle(
+                                    color: darkGreen,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold))),
+                        const SizedBox(height: 18),
+                        const Text('Makanan berlebih, manfaat lebih besar.',
+                            style: TextStyle(
+                                fontSize: 27,
+                                height: 1.2,
+                                fontWeight: FontWeight.bold,
+                                color: ink)),
+                        const SizedBox(height: 12),
+                        const Text(
+                            'Temukan makanan layak konsumsi dan hubungkan dengan orang yang membutuhkannya.',
+                            style: TextStyle(
+                                color: muted, height: 1.5, fontSize: 14)),
+                        const Spacer(),
+                        PrimaryButton(
+                          label: 'Mulai sekarang',
+                          onPressed: () => go(
+                            context,
+                            RegisterScreen(
+                              onLoginSuccess: getHomeByRole,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Center(
+                            child: TextButton(
+                          onPressed: () => go(
+                            context,
+                            LoginScreen(
+                              onLoginSuccess: (user) => getHomeByRole(user),
+                            ),
+                          ),
+                          child: const Text(
+                            'Sudah punya akun? Masuk',
+                            style: TextStyle(color: darkGreen),
+                          ),
+                        )),
+                      ]),
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            Center(
-                child: TextButton(
-              onPressed: () => go(
-                context,
-                LoginScreen(
-                  onLoginSuccess: (user) => getHomeByRole(user),
-                ),
-              ),
-              child: const Text(
-                'Sudah punya akun? Masuk',
-                style: TextStyle(color: darkGreen),
-              ),
-            )),
-          ]),
-        )),
+          ),
+        ),
       );
 }
 
@@ -264,16 +272,29 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int index = 0;
   int activityRefreshKey = 0;
+  late Map<String, dynamic> currentUser = Map.from(widget.user);
+
+  Future<void> logout() async {
+    await DatabaseHelper.instance.clearSession();
+    AppPreferences.textScale.value = 1;
+    AppPreferences.rememberLogin.value = true;
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(
+          builder: (_) => LoginScreen(onLoginSuccess: getHomeByRole)),
+      (_) => false,
+    );
+  }
 
   List<Widget> get pages => [
-        HomeScreen(user: widget.user),
-        ExploreScreen(user: widget.user),
-        DonateScreen(user: widget.user),
-        ActivityScreen(
-          key: ValueKey(activityRefreshKey),
-          user: widget.user,
-        ),
-        ProfileScreen(user: widget.user),
+        HomeScreen(user: currentUser),
+        ExploreScreen(user: currentUser),
+        DonateScreen(user: currentUser),
+        LocalActivityPage(userId: currentUser['id'] as int),
+        ProfileHub(
+            user: currentUser,
+            onLogout: logout,
+            onUserChanged: (value) => setState(() => currentUser = value)),
       ];
 
   @override
@@ -331,11 +352,35 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   late Future<List<Food>> foodsFuture;
+  String homeLocation = 'Pilih alamat utama';
 
   @override
   void initState() {
     super.initState();
     foodsFuture = loadFoods();
+    loadLocation();
+  }
+
+  Future<void> loadLocation() async {
+    final addresses =
+        await DatabaseHelper.instance.getAddresses(widget.user['id'] as int);
+    if (!mounted) return;
+    setState(() => homeLocation = addresses.isEmpty
+        ? 'Pilih alamat utama'
+        : (addresses.firstWhere((a) => a['is_default'] == 1,
+            orElse: () => addresses.first)['address'] as String));
+  }
+
+  Future<void> openExplore([String category = 'Semua']) async {
+    await Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => Scaffold(
+              appBar: AppBar(title: const Text('Jelajahi makanan')),
+              body: ExploreScreen(user: widget.user, initialCategory: category),
+            )));
+    if (mounted)
+      setState(() {
+        foodsFuture = loadFoods();
+      });
   }
 
   Future<List<Food>> loadFoods() async {
@@ -366,16 +411,25 @@ class _HomeScreenState extends State<HomeScreen> {
                     fontSize: 21, fontWeight: FontWeight.bold, color: ink),
               ),
               const Spacer(),
-              const Icon(Icons.location_on_outlined, color: green, size: 18),
-              const Text(
-                'Jakarta Selatan',
-                style: TextStyle(fontSize: 12, color: muted),
-              ),
+              Flexible(
+                  child: TextButton.icon(
+                onPressed: () async {
+                  await Navigator.of(context).push(MaterialPageRoute(
+                      builder: (_) =>
+                          AddressesPage(userId: widget.user['id'] as int)));
+                  await loadLocation();
+                },
+                icon: const Icon(Icons.location_on_outlined, size: 18),
+                label: Text(homeLocation,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12)),
+              )),
             ]),
             const SizedBox(height: 30),
-            const Text(
-              'Halo, Sahabat!',
-              style: TextStyle(
+            Text(
+              'Halo, ${widget.user['name']}!',
+              style: const TextStyle(
                   fontSize: 26, fontWeight: FontWeight.bold, color: ink),
             ),
             const SizedBox(height: 7),
@@ -389,7 +443,7 @@ class _HomeScreenState extends State<HomeScreen> {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(20),
                 gradient: const LinearGradient(
-                  colors: [Color(0xFF0B8055), Color(0xFF35C98A)],
+                  colors: [darkGreen, green],
                 ),
               ),
               child: Column(
@@ -404,10 +458,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   const SizedBox(height: 14),
                   TextButton(
-                    onPressed: () => showMsg(
-                      context,
-                      'Re-Food menghubungkan makanan berlebih dengan orang yang membutuhkan.',
-                    ),
+                    onPressed: () => go(context, const HelpPage()),
                     style: TextButton.styleFrom(
                       backgroundColor: Colors.white,
                       foregroundColor: darkGreen,
@@ -421,20 +472,25 @@ class _HomeScreenState extends State<HomeScreen> {
             const SectionTitle('Temukan makanan'),
             const SizedBox(height: 12),
             GestureDetector(
-              onTap: () => go(
-                context,
-                ExploreScreen(user: widget.user),
-              ),
+              onTap: openExplore,
               child: const SearchBox(hint: 'Cari makanan di sekitarmu'),
             ),
             const SizedBox(height: 24),
             const SectionTitle('Kategori'),
             const SizedBox(height: 12),
-            Row(children: const [
-              CategoryTile(icon: '🍱', label: 'Siap Saji'),
-              CategoryTile(icon: '🥦', label: 'Sayuran'),
-              CategoryTile(icon: '🍎', label: 'Buah'),
-              CategoryTile(icon: '🥖', label: 'Roti'),
+            Row(children: [
+              CategoryTile(
+                  icon: '🍱',
+                  label: 'Siap saji',
+                  onTap: () => openExplore('Siap saji')),
+              CategoryTile(
+                  icon: '🥦',
+                  label: 'Sayur',
+                  onTap: () => openExplore('Sayur')),
+              CategoryTile(
+                  icon: '🍎', label: 'Buah', onTap: () => openExplore('Buah')),
+              CategoryTile(
+                  icon: '🥖', label: 'Roti', onTap: () => openExplore('Roti')),
             ]),
             const SizedBox(height: 24),
             const SectionTitle('Pilihan untukmu'),
@@ -477,6 +533,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: FoodCard(
                         food: foodList[i],
                         userId: widget.user['id'] as int,
+                        onReturn: () => setState(() {
+                          foodsFuture = loadFoods();
+                        }),
                       ),
                     ),
                   );
@@ -517,25 +576,35 @@ class SearchBox extends StatelessWidget {
 
 class CategoryTile extends StatelessWidget {
   final String icon, label;
-  const CategoryTile({super.key, required this.icon, required this.label});
+  final VoidCallback onTap;
+  const CategoryTile(
+      {super.key,
+      required this.icon,
+      required this.label,
+      required this.onTap});
   @override
   Widget build(BuildContext context) => Expanded(
-      child: Container(
-          margin: const EdgeInsets.only(right: 7),
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          decoration: BoxDecoration(
-              color: Colors.white, borderRadius: BorderRadius.circular(14)),
-          child: Column(children: [
-            Text(icon, style: const TextStyle(fontSize: 23)),
-            const SizedBox(height: 5),
-            Text(label, style: const TextStyle(fontSize: 10, color: ink))
-          ])));
+      child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: Container(
+              margin: const EdgeInsets.only(right: 7),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              decoration: BoxDecoration(
+                  color: Colors.white, borderRadius: BorderRadius.circular(14)),
+              child: Column(children: [
+                Text(icon, style: const TextStyle(fontSize: 23)),
+                const SizedBox(height: 5),
+                Text(label, style: const TextStyle(fontSize: 10, color: ink))
+              ]))));
 }
 
 class ExploreScreen extends StatefulWidget {
   final Map<String, dynamic> user;
+  final String initialCategory;
 
-  const ExploreScreen({super.key, required this.user});
+  const ExploreScreen(
+      {super.key, required this.user, this.initialCategory = 'Semua'});
 
   @override
   State<ExploreScreen> createState() => _ExploreScreenState();
@@ -552,6 +621,7 @@ class _ExploreScreenState extends State<ExploreScreen> {
   @override
   void initState() {
     super.initState();
+    category = widget.initialCategory;
     foodsFuture = loadFoods();
   }
 
@@ -647,7 +717,8 @@ class _ExploreScreenState extends State<ExploreScreen> {
                         ) ||
                     f.seller.toLowerCase().contains(
                           query.toLowerCase(),
-                        );
+                        ) ||
+                    f.location.toLowerCase().contains(query.toLowerCase());
 
                 return matchCategory && matchQuery;
               }).toList();
@@ -677,6 +748,9 @@ class _ExploreScreenState extends State<ExploreScreen> {
                 itemBuilder: (context, i) => FoodCard(
                   food: filtered[i],
                   userId: widget.user['id'] as int,
+                  onReturn: () => setState(() {
+                    foodsFuture = loadFoods();
+                  }),
                 ),
               );
             },
@@ -690,23 +764,26 @@ class _ExploreScreenState extends State<ExploreScreen> {
 class FoodCard extends StatelessWidget {
   final Food food;
   final int userId;
+  final VoidCallback? onReturn;
 
   const FoodCard({
     super.key,
     required this.food,
     required this.userId,
+    this.onReturn,
   });
 
   @override
   Widget build(BuildContext context) => InkWell(
         borderRadius: BorderRadius.circular(17),
-        onTap: () => go(
-          context,
-          FoodDetailScreen(
-            food: food,
-            userId: userId,
-          ),
-        ),
+        onTap: () async {
+          await Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => FoodDetailScreen(
+                    food: food,
+                    userId: userId,
+                  )));
+          onReturn?.call();
+        },
         child: Container(
           decoration: BoxDecoration(
             color: Colors.white,
@@ -721,19 +798,8 @@ class FoodCard extends StatelessWidget {
                   borderRadius: const BorderRadius.vertical(
                     top: Radius.circular(17),
                   ),
-                  child: Image.asset(
+                  child: LocalFoodImage(
                     food.image,
-                    width: double.infinity,
-                    fit: BoxFit.cover,
-                    errorBuilder: (context, error, stackTrace) {
-                      return const Center(
-                        child: Icon(
-                          Icons.image_not_supported,
-                          size: 40,
-                          color: muted,
-                        ),
-                      );
-                    },
                   ),
                 ),
               ),
@@ -795,9 +861,26 @@ class FoodDetailScreen extends StatefulWidget {
 
 class _FoodDetailScreenState extends State<FoodDetailScreen> {
   bool isLoading = false;
+  int quantity = 1;
 
   Future<void> _pesanMakanan() async {
     if (isLoading) return;
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+              title: const Text('Konfirmasi pesanan'),
+              content: Text(
+                  '${widget.food.name}\n$quantity paket · Rp ${(widget.food.priceValue * quantity).toStringAsFixed(0)}\nPembayaran dan pengambilan diatur langsung dengan pemberi makanan.'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('Batal')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('Buat pesanan'))
+              ],
+            ));
+    if (confirmed != true || !mounted) return;
 
     setState(() => isLoading = true);
 
@@ -805,7 +888,7 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
       await DatabaseHelper.instance.createTransaction(
         userId: widget.userId,
         foodId: widget.food.id,
-        quantity: 1,
+        quantity: quantity,
       );
 
       if (!mounted) return;
@@ -849,19 +932,7 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Image.asset(
-                  food.image,
-                  fit: BoxFit.cover,
-                  errorBuilder: (context, error, stackTrace) {
-                    return const Center(
-                      child: Icon(
-                        Icons.image_not_supported,
-                        size: 50,
-                        color: muted,
-                      ),
-                    );
-                  },
-                ),
+                LocalFoodImage(food.image),
                 Positioned(
                   top: 45,
                   left: 20,
@@ -916,6 +987,27 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
                   icon: Icons.inventory_2_outlined,
                   text: 'Stok tersedia: ${food.stock} paket',
                 ),
+                InfoRow(icon: Icons.location_on_outlined, text: food.location),
+                if (food.expiryDate.isNotEmpty)
+                  InfoRow(
+                      icon: Icons.event,
+                      text: 'Kedaluwarsa: ${food.expiryDate.split('T').first}'),
+                Row(children: [
+                  const Expanded(child: Text('Jumlah paket')),
+                  IconButton(
+                      onPressed: !isLoading && quantity > 1
+                          ? () => setState(() => quantity--)
+                          : null,
+                      tooltip: 'Kurangi jumlah',
+                      icon: const Icon(Icons.remove)),
+                  Text('$quantity'),
+                  IconButton(
+                      onPressed: !isLoading && quantity < food.stock
+                          ? () => setState(() => quantity++)
+                          : null,
+                      tooltip: 'Tambah jumlah',
+                      icon: const Icon(Icons.add)),
+                ]),
                 const SizedBox(height: 20),
                 InfoRow(
                   icon: Icons.access_time,
@@ -936,7 +1028,7 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
                   ? 'Stok habis'
                   : isLoading
                       ? 'Memproses pesanan...'
-                      : 'Pesan makanan · ${food.price}',
+                      : 'Pesan $quantity paket · Rp ${(food.priceValue * quantity).toStringAsFixed(0)}',
               enabled: !isLoading && food.stock > 0,
               onPressed: _pesanMakanan,
             ),
@@ -968,7 +1060,7 @@ class InfoRow extends StatelessWidget {
       child: Row(children: [
         Icon(icon, size: 19, color: green),
         const SizedBox(width: 12),
-        Text(text, style: const TextStyle(color: muted))
+        Expanded(child: Text(text, style: const TextStyle(color: muted)))
       ]));
 }
 
@@ -996,6 +1088,7 @@ class _DonateScreenState extends State<DonateScreen> {
   String? imageName;
   DateTime? expiry;
   bool isLoading = false;
+  String category = 'Siap saji';
 
   @override
   void dispose() {
@@ -1017,7 +1110,7 @@ class _DonateScreenState extends State<DonateScreen> {
       if (selectedImage == null) return;
 
       final bytes = await selectedImage.readAsBytes();
-
+      if (!mounted) return;
       setState(() {
         imageBytes = bytes;
         imageName = selectedImage.name;
@@ -1063,7 +1156,7 @@ class _DonateScreenState extends State<DonateScreen> {
         foodData: {
           'name': name.text.trim(),
           'description': notes.text.trim(),
-          'category': 'Donasi',
+          'category': category,
           'price': 0.0,
           'image': imageData,
           'seller': widget.user['name']?.toString() ?? 'Pengguna',
@@ -1077,7 +1170,7 @@ class _DonateScreenState extends State<DonateScreen> {
 
       showMsg(
         context,
-        'Donasi ${name.text.trim()} berhasil dipublikasikan!',
+        'Donasi ${name.text.trim()} tersimpan dan menunggu persetujuan admin.',
       );
 
       name.clear();
@@ -1115,6 +1208,44 @@ class _DonateScreenState extends State<DonateScreen> {
           const SizedBox(height: 22),
 
           // Pilih dan tampilkan gambar makanan.
+          DropdownButtonFormField<String>(
+            initialValue: category,
+            decoration: const InputDecoration(labelText: 'Kategori makanan'),
+            items: const ['Siap saji', 'Sayur', 'Buah', 'Roti']
+                .map((value) =>
+                    DropdownMenuItem(value: value, child: Text(value)))
+                .toList(),
+            onChanged:
+                isLoading ? null : (value) => setState(() => category = value!),
+          ),
+          const SizedBox(height: 16),
+          TextButton.icon(
+              onPressed: () async {
+                final addresses = await DatabaseHelper.instance
+                    .getAddresses(widget.user['id'] as int);
+                if (!context.mounted) return;
+                if (addresses.isEmpty) {
+                  await Navigator.of(context).push(MaterialPageRoute(
+                      builder: (_) =>
+                          AddressesPage(userId: widget.user['id'] as int)));
+                  return;
+                }
+                final selected = await showDialog<String>(
+                    context: context,
+                    builder: (context) => SimpleDialog(
+                          title: const Text('Pilih alamat'),
+                          children: addresses
+                              .map((address) => SimpleDialogOption(
+                                  onPressed: () => Navigator.pop(
+                                      context, address['address'] as String),
+                                  child: Text(
+                                      '${address['label']} · ${address['address']}')))
+                              .toList(),
+                        ));
+                if (selected != null && mounted) location.text = selected;
+              },
+              icon: const Icon(Icons.location_on_outlined),
+              label: const Text('Gunakan alamat tersimpan')),
           InkWell(
             onTap: isLoading ? null : pickImage,
             borderRadius: BorderRadius.circular(16),
@@ -1257,456 +1388,4 @@ class _DonateScreenState extends State<DonateScreen> {
       ),
     );
   }
-}
-
-class ActivityScreen extends StatefulWidget {
-  final Map<String, dynamic> user;
-
-  const ActivityScreen({
-    super.key,
-    required this.user,
-  });
-
-  @override
-  State<ActivityScreen> createState() => _ActivityScreenState();
-}
-
-class _ActivityScreenState extends State<ActivityScreen> {
-  int tab = 0;
-
-  late Future<List<Map<String, dynamic>>> transactionsFuture;
-  late Future<List<Map<String, dynamic>>> donationsFuture;
-
-  @override
-  void initState() {
-    super.initState();
-    transactionsFuture = loadTransactions();
-    donationsFuture = DatabaseHelper.instance.getDonations(
-      widget.user['id'] as int,
-    );
-  }
-
-  Future<List<Map<String, dynamic>>> loadTransactions() {
-    final userId = widget.user['id'] as int;
-
-    return DatabaseHelper.instance.getTransactions(userId);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          const SectionTitle('Aktivitas'),
-          const SizedBox(height: 7),
-          const Text(
-            'Pantau pesanan dan kontribusimu.',
-            style: TextStyle(color: muted),
-          ),
-          const SizedBox(height: 20),
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(
-                value: 0,
-                label: Text('PESANAN'),
-              ),
-              ButtonSegment(
-                value: 1,
-                label: Text('DONASI'),
-              ),
-            ],
-            selected: {tab},
-            onSelectionChanged: (value) {
-              setState(() {
-                tab = value.first;
-              });
-            },
-          ),
-          const SizedBox(height: 18),
-          if (tab == 0)
-            FutureBuilder<List<Map<String, dynamic>>>(
-              future: transactionsFuture,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(30),
-                      child: CircularProgressIndicator(),
-                    ),
-                  );
-                }
-
-                if (snapshot.hasError) {
-                  return const Center(
-                    child: Text('Gagal memuat riwayat pesanan.'),
-                  );
-                }
-
-                final transactions = snapshot.data ?? [];
-
-                if (transactions.isEmpty) {
-                  return const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(30),
-                      child: Text(
-                        'Belum ada pesanan.\nPesananmu akan muncul di sini.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: muted),
-                      ),
-                    ),
-                  );
-                }
-
-                return Column(
-                  children: transactions.map((transaction) {
-                    final image = transaction['food_image']?.toString() ?? '';
-
-                    final foodName =
-                        transaction['food_name']?.toString() ?? 'Makanan';
-
-                    final seller =
-                        transaction['food_seller']?.toString() ?? 'Penjual';
-
-                    final status = transaction['status']?.toString() ??
-                        'Menunggu pengambilan';
-
-                    final date = transaction['created_at']?.toString() ?? '';
-
-                    return ActivityCard(
-                      image: image,
-                      title: foodName,
-                      subtitle: '$seller · ${formatActivityDate(date)}',
-                      status: status,
-                    );
-                  }).toList(),
-                );
-              },
-            )
-          else
-            FutureBuilder<List<Map<String, dynamic>>>(
-              future: donationsFuture,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(30),
-                      child: CircularProgressIndicator(),
-                    ),
-                  );
-                }
-
-                if (snapshot.hasError) {
-                  return const Center(
-                    child: Text('Gagal memuat riwayat donasi.'),
-                  );
-                }
-
-                final donations = snapshot.data ?? [];
-
-                if (donations.isEmpty) {
-                  return const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(30),
-                      child: Text(
-                        'Belum ada donasi.\nDonasi yang kamu publikasikan akan muncul di sini.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: muted),
-                      ),
-                    ),
-                  );
-                }
-
-                return Column(
-                  children: donations.map((donation) {
-                    return ActivityCard(
-                      image: donation['food_image']?.toString() ?? '',
-                      title: donation['food_name']?.toString() ?? 'Makanan',
-                      subtitle:
-                          '${donation['food_seller'] ?? 'Donasi kamu'} · ${donation['food_location'] ?? '-'}',
-                      status: donation['status']?.toString() ?? 'pending',
-                    );
-                  }).toList(),
-                );
-              },
-            ),
-        ],
-      ),
-    );
-  }
-
-  String formatActivityDate(String date) {
-    if (date.isEmpty) return 'Tanggal tidak tersedia';
-
-    final parsedDate = DateTime.tryParse(date);
-
-    if (parsedDate == null) return date;
-
-    return '${parsedDate.day.toString().padLeft(2, '0')}-'
-        '${parsedDate.month.toString().padLeft(2, '0')}-'
-        '${parsedDate.year}';
-  }
-}
-
-class ActivityCard extends StatelessWidget {
-  final String image;
-  final String title;
-  final String subtitle;
-  final String status;
-
-  const ActivityCard({
-    super.key,
-    required this.image,
-    required this.title,
-    required this.subtitle,
-    required this.status,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 13),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: const Color(0xFFEAF0EC),
-        ),
-      ),
-      child: Row(
-        children: [
-          ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: image.startsWith('base64:')
-                  ? Image.memory(
-                      base64Decode(image.substring(7)),
-                      width: 68,
-                      height: 68,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) {
-                        return const Icon(Icons.image_not_supported);
-                      },
-                    )
-                  : Image.asset(
-                      image,
-                      width: 68,
-                      height: 68,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) {
-                        return const Icon(Icons.image_not_supported);
-                      },
-                    )),
-          const SizedBox(width: 13),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: ink,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  subtitle,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: muted,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  status,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: darkGreen,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class ProfileScreen extends StatelessWidget {
-  final Map<String, dynamic> user;
-
-  const ProfileScreen({
-    super.key,
-    required this.user,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final String name = user['name']?.toString() ?? 'Pengguna Re-Food';
-    final String email = user['email']?.toString() ?? '-';
-    final String phone = user['phone']?.toString() ?? '-';
-
-    final String initial =
-        name.trim().isNotEmpty ? name.trim()[0].toUpperCase() : 'R';
-
-    return SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          const SectionTitle('Profil saya'),
-          const SizedBox(height: 7),
-          const Text(
-            'Kelola informasi akun Re-Food.',
-            style: TextStyle(color: muted),
-          ),
-          const SizedBox(height: 22),
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: const Color(0xFFEAF0EC)),
-            ),
-            child: Row(
-              children: [
-                CircleAvatar(
-                  radius: 32,
-                  backgroundColor: paleGreen,
-                  child: Text(
-                    initial,
-                    style: const TextStyle(
-                      fontSize: 28,
-                      color: darkGreen,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 15),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: ink,
-                          fontSize: 16,
-                        ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        email,
-                        style: const TextStyle(
-                          color: muted,
-                          fontSize: 12,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        phone,
-                        style: const TextStyle(
-                          color: muted,
-                          fontSize: 12,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      const Text(
-                        'AKUN AKTIF',
-                        style: TextStyle(
-                          color: darkGreen,
-                          fontSize: 10,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-          const ProfileOption(
-            icon: Icons.person_outline,
-            label: 'Data pribadi',
-          ),
-          const ProfileOption(
-            icon: Icons.receipt_long_outlined,
-            label: 'Riwayat pesanan',
-          ),
-          const ProfileOption(
-            icon: Icons.favorite_border,
-            label: 'Donasi saya',
-          ),
-          const ProfileOption(
-            icon: Icons.location_on_outlined,
-            label: 'Alamat tersimpan',
-          ),
-          const ProfileOption(
-            icon: Icons.settings_outlined,
-            label: 'Pengaturan',
-          ),
-          const ProfileOption(
-            icon: Icons.help_outline,
-            label: 'Pusat bantuan',
-          ),
-          const SizedBox(height: 14),
-          OutlinedButton.icon(
-            onPressed: () => showDialog(
-              context: context,
-              builder: (_) => AlertDialog(
-                title: const Text('Keluar dari akun?'),
-                content: const Text(
-                  'Apakah kamu yakin ingin keluar dari akun Re-Food?',
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Batal'),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      Navigator.pushAndRemoveUntil(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => LoginScreen(
-                            onLoginSuccess: (user) => getHomeByRole(user),
-                          ),
-                        ),
-                        (_) => false,
-                      );
-                    },
-                    child: const Text('Keluar'),
-                  ),
-                ],
-              ),
-            ),
-            icon: const Icon(Icons.logout),
-            label: const Text('Keluar'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class ProfileOption extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  const ProfileOption({super.key, required this.icon, required this.label});
-  @override
-  Widget build(BuildContext context) => Container(
-      margin: const EdgeInsets.only(bottom: 9),
-      decoration: BoxDecoration(
-          color: Colors.white, borderRadius: BorderRadius.circular(14)),
-      child: ListTile(
-          leading: Icon(icon, color: darkGreen),
-          title: Text(label,
-              style: const TextStyle(color: ink, fontWeight: FontWeight.w500)),
-          trailing: const Icon(Icons.chevron_right, color: muted),
-          onTap: () => showMsg(context, 'Halaman $label belum dibuat.')));
 }
