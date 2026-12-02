@@ -155,6 +155,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
           const SizedBox(height: 24),
           PrimaryButton(
             label: isLoading ? 'Menyimpan...' : 'Buat akun',
+            enabled: !isLoading,
             onPressed: () {
               if (!isLoading) {
                 _register();

@@ -1,12 +1,6 @@
 import 'package:flutter/material.dart';
-
-// Warna utama Re-Food.
-const Color green = Color(0xFF20B879);
-const Color darkGreen = Color(0xFF087A50);
-const Color paleGreen = Color(0xFFEAF8F0);
-const Color ink = Color(0xFF17352A);
-const Color muted = Color(0xFF7C8B83);
-const Color canvas = Color(0xFFF8FAF8);
+import '../../theme/app_theme.dart';
+export '../../theme/app_theme.dart';
 
 // Tombol utama aplikasi.
 class PrimaryButton extends StatelessWidget {

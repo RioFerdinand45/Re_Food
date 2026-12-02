@@ -59,8 +59,25 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
+      final userId = (user['id'] as num).toInt();
+      final settings = await DatabaseHelper.instance.getUserSettings(userId);
+      final rememberLogin = settings['remember_login'] == 1;
+      final textScale = (settings['text_scale'] as num?)?.toDouble() ?? 1.0;
+      if (rememberLogin) {
+        await DatabaseHelper.instance.saveSession(userId);
+      } else {
+        await DatabaseHelper.instance.clearSession();
+      }
+      if (!mounted) return;
+
+      AppPreferences.rememberLogin.value = rememberLogin;
+      AppPreferences.textScale.value = textScale;
+
       if (widget.onLoginSuccess != null) {
-        go(context, widget.onLoginSuccess!(user));
+        Navigator.of(context).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (_) => widget.onLoginSuccess!(user)),
+          (route) => false,
+        );
       } else {
         showMsg(context, 'Navigasi login belum dikonfigurasi.');
       }
@@ -157,51 +174,16 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
           ],
 
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text(
-                    'Fitur pemulihan kata sandi belum terhubung.',
-                  ),
-                ),
-              ),
-              child: const Text(
-                'Lupa kata sandi?',
-                style: TextStyle(color: darkGreen),
-              ),
-            ),
-          ),
+          const SizedBox(height: 24),
 
           PrimaryButton(
             label: isLoading ? 'Memproses...' : 'Masuk',
+            enabled: !isLoading,
             onPressed: () {
               if (!isLoading) {
                 _login();
               }
             },
-          ),
-
-          const SizedBox(height: 24),
-
-          const Center(
-            child: Text(
-              'atau masuk dengan',
-              style: TextStyle(color: muted),
-            ),
-          ),
-
-          const SizedBox(height: 14),
-
-          OutlinedButton.icon(
-            onPressed: () =>
-                showMsg(context, 'Login Google belum dikonfigurasi.'),
-            icon: const Icon(Icons.g_mobiledata, size: 28),
-            label: const Text('Lanjutkan dengan Google'),
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size.fromHeight(50),
-            ),
           ),
 
           const SizedBox(height: 14),
