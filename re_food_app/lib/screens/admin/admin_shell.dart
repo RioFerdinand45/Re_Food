@@ -29,7 +29,7 @@ class _AdminShellState extends State<AdminShell> {
         0 => AdminDashboardScreen(user: widget.user),
         1 => const AdminUsersScreen(),
         2 => const AdminFoodsScreen(),
-        3 => const AdminOrdersScreen(),
+        3 => AdminOrdersScreen(adminId: widget.user['id'] as int),
         _ => const AdminDonationsScreen(),
       };
 
@@ -1048,11 +1048,13 @@ class _FoodFormDialogState extends State<FoodFormDialog> {
 // ========================================
 
 class AdminOrdersScreen extends StatelessWidget {
-  const AdminOrdersScreen({super.key});
+  const AdminOrdersScreen({super.key, required this.adminId});
+
+  final int adminId;
 
   @override
   Widget build(BuildContext context) {
-    return const OrderHistoryPage(userId: 0, admin: true);
+    return OrderHistoryPage(userId: adminId, admin: true);
   }
 }
 

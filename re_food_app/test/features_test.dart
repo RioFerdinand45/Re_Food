@@ -14,6 +14,12 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 final _db = DatabaseHelper.instance;
 
+Future<int> _adminId() async {
+  final database = await _db.database;
+  return (await database.query('users', where: "role = 'admin'")).single['id']
+      as int;
+}
+
 Future<void> _settle(WidgetTester tester) async {
   // FFI runs outside the widget test's fake clock.
   var idle = 0;
@@ -306,7 +312,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('OrderHistory cancellation restores sold-out stock exactly once',
+  testWidgets('OrderHistory requires a reason and admin approval to cancel',
       (tester) async {
     _phoneSize(tester, const Size(1080, 1920), 3);
     final foodId = await _read(
@@ -328,20 +334,113 @@ void main() {
     await _tap(tester, find.text('Riwayat pesanan'));
     expect(find.byType(OrderHistoryPage), findsOneWidget);
     expect(find.text('Order fixture'), findsOneWidget);
-    await _tap(tester, find.text('Batalkan'));
-    await _tap(tester, find.text('Batalkan pesanan'));
+    await _tap(tester, find.text('Ajukan pembatalan'));
+    await _tap(tester, find.text('Kirim pengajuan'));
+    expect(
+        await _read(
+            tester,
+            () async =>
+                (await _db.getTransactions(userId)).single['cancellation_id']),
+        isNull);
+    const reason = 'Saya berhalangan mengambil pesanan hari ini.';
+    await _enter(tester, 'Alasan pembatalan', reason);
+    await _tap(tester, find.text('Kirim pengajuan'));
     final transactions = await _read(tester, () => _db.getTransactions(userId));
     expect(transactions.single, containsPair('id', transactionId));
-    expect(transactions.single, containsPair('status', 'cancelled'));
+    expect(transactions.single, containsPair('status', 'pending'));
+    expect(transactions.single, containsPair('cancellation_status', 'pending'));
+    expect(find.text('Ajukan pembatalan'), findsNothing);
+    expect(
+        (await _read(tester, _db.getAllFoods))
+            .singleWhere((row) => row['id'] == foodId),
+        containsPair('stock', 0));
+
+    final adminId = await _read(tester, _adminId);
+    await tester.pumpWidget(MaterialApp(
+        theme: buildAppTheme(),
+        home: OrderHistoryPage(userId: adminId, admin: true)));
+    await _settle(tester);
+    expect(find.textContaining(reason), findsWidgets);
+    expect(find.text('Selesaikan'), findsNothing);
+    await _tap(tester, find.text('Setujui pembatalan'));
+    await _tap(
+        tester,
+        find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Setujui pembatalan')));
+    final cancelled =
+        (await _read(tester, () => _db.getTransactions(userId))).single;
+    expect(cancelled, containsPair('status', 'cancelled'));
+    expect(cancelled, containsPair('cancellation_status', 'approved'));
     final foods = await _read(tester, _db.getAllFoods);
     final food = foods.singleWhere((row) => row['id'] == foodId);
     expect(food, containsPair('stock', 2));
     expect(food, containsPair('status', 'available'));
-    expect(find.text('Batalkan'), findsNothing);
+    expect(find.text('Setujui pembatalan'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Cart checks out two menus as one visible order', (tester) async {
+    _phoneSize(tester, const Size(1080, 1920), 3);
+    final rice = await _food(tester, 'Cart Rice');
+    final bread = await _food(tester, 'Cart Bread');
+    await tester.pumpWidget(ReFoodApp(initialUser: user));
+    await _settle(tester);
+    for (final name in ['Cart Rice', 'Cart Bread']) {
+      await _tap(tester, find.text(name));
+      await _tap(tester, find.text('Tambah ke keranjang'));
+      await _tap(tester, find.byIcon(Icons.arrow_back));
+    }
+    expect(await _read(tester, () => _db.getTransactions(userId)), isEmpty);
+    if (find.byTooltip('Keranjang').evaluate().isEmpty) {
+      await tester.scrollUntilVisible(find.byTooltip('Keranjang'), -200,
+          scrollable: find.byType(Scrollable).first);
+    }
+    await _tap(tester, find.byTooltip('Keranjang'));
+    await _tap(tester, find.byTooltip('Tambah Cart Rice'));
+    await _tap(tester, find.text('Pesan semua'));
+    await _tap(tester, find.text('Buat pesanan'));
+    expect(find.byType(LocalActivityPage), findsOneWidget);
+    expect(find.text('Cart Rice + 1 menu'), findsOneWidget);
+    await _tap(tester, find.text('Lihat detail'));
+    expect(find.text('Cart Rice'), findsOneWidget);
+    expect(find.text('Cart Bread'), findsOneWidget);
+    final items = await _read(tester, () => _db.getTransactions(userId));
+    expect(items.map((row) => row['food_id']), [bread, rice]);
+    expect(items.map((row) => row['quantity']), [1, 2]);
+    expect(items.first['checkout_id'], items.last['id']);
+    expect(await _read(tester, () => _db.getCart(userId)), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A completed order can be reviewed and read in the food detail',
+      (tester) async {
+    _phoneSize(tester, const Size(1080, 1920), 3);
+    final food = await _food(tester, 'Reviewed Rice');
+    final orderId = await _read(tester,
+        () => _db.createTransaction(userId: userId, foodId: food, quantity: 1));
+    final adminId = await _read(tester, _adminId);
+    await _read(
+        tester, () => _db.completeOrder(orderId: orderId, adminId: adminId));
+    await tester.pumpWidget(ReFoodApp(initialUser: user));
+    await _settle(tester);
+    await _tap(tester, find.byIcon(Icons.person_outline));
+    await _tap(tester, find.text('Riwayat pesanan'));
+    await _tap(tester, find.text('Tulis ulasan'));
+    await _tap(tester, find.text('5 bintang'));
+    await _enter(tester, 'Komentar', 'Nasi masih hangat.');
+    await _tap(tester, find.text('Simpan ulasan'));
+    expect(find.text('Edit ulasan'), findsOneWidget);
     await tester.pageBack();
     await _settle(tester);
-    await _tap(tester, find.text('Riwayat pesanan'));
-    expect(find.text('Batalkan'), findsNothing);
+    await _tap(tester, find.byIcon(Icons.home_outlined));
+    await _tap(tester, find.text('Reviewed Rice'));
+    expect(find.byType(FoodDetailScreen), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Ulasan pembeli'), 140);
+    await _settle(tester);
+    expect(find.text('Ulasan pembeli'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Nasi masih hangat.'), 100);
+    expect(find.text('Nasi masih hangat.'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

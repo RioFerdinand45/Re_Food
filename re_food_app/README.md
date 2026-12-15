@@ -10,6 +10,9 @@ Re-Food adalah aplikasi Flutter lokal untuk berbagi makanan berlebih. Akun, maka
 - Home dengan alamat utama, pintasan kategori, pencarian menuju Explore, dan panduan penggunaan.
 - Explore dengan pencarian nama makanan, penyedia, atau lokasi, serta filter Siap saji, Sayur, Buah, dan Roti.
 - Detail makanan dengan harga, stok, lokasi pengambilan, tanggal kedaluwarsa jika ada, pilihan jumlah, dan konfirmasi pesanan.
+- Keranjang per akun untuk mengatur jumlah porsi dan memesan beberapa menu sekaligus.
+- Ulasan berupa penilaian 1–5 bintang dengan komentar opsional. Ulasan pembeli tampil di detail makanan.
+- Pengajuan pembatalan pesanan dengan alasan yang dapat disetujui atau ditolak admin.
 - Donasi dengan foto dari galeri, kategori, jumlah porsi, tanggal kedaluwarsa, lokasi, dan catatan opsional. Alamat tersimpan dapat disalin ke lokasi donasi.
 - Activity dan profil dengan riwayat pesanan/donasi, filter status, detail, serta tindakan sesuai status.
 - Ubah nama, email, dan telepon; kelola alamat pribadi dan satu alamat utama per akun.
@@ -27,15 +30,16 @@ Database menyiapkan akun demo berikut saat dibuka:
 | --- | --- |
 | `admin45@gmail.com` | `admin456` |
 
-Akun ini ditujukan untuk prototipe lokal, bukan autentikasi produksi. Admin dapat melihat ringkasan, daftar pengguna biasa, semua makanan, semua pesanan, dan semua donasi pada database perangkat tersebut. Admin dapat menambah/mengubah/menghapus makanan, memproses donasi, serta menyelesaikan atau membatalkan pesanan.
+Akun ini ditujukan untuk prototipe lokal, bukan autentikasi produksi. Admin dapat melihat ringkasan, daftar pengguna biasa, semua makanan, semua pesanan, dan semua donasi pada database perangkat tersebut. Admin dapat menambah/mengubah/menghapus makanan, memproses donasi, menyelesaikan pesanan, dan memutuskan pengajuan pembatalan.
 
-Untuk mencoba persetujuan donasi, gunakan **HP/emulator dan instalasi aplikasi yang sama**: buat donasi sebagai pengguna, keluar, masuk sebagai admin, lalu proses donasi. Admin pada HP lain tidak menerima data tersebut.
+Untuk mencoba persetujuan donasi atau pembatalan, gunakan **HP/emulator dan instalasi aplikasi yang sama**. Kirim pengajuan dari akun pengguna, keluar, masuk sebagai admin, lalu proses pengajuan di tab yang sesuai. Data lokal tersedia pada instalasi tersebut.
 
 ### Aturan data
 
-- Database `refood.db` memakai schema versi 4 dan foreign key. Pembuatan database baru mengisi empat makanan contoh dan akun admin. Migrasi v3 ke v4 menambahkan alamat, pengaturan, sesi, dan snapshot pesanan; migrasi ini memiliki test.
-- Pesanan baru berstatus `pending`; stok dikurangi dalam transaksi SQLite. Jumlah tidak boleh melebihi stok, makanan harus tersedia dan belum kedaluwarsa.
-- Pengguna dapat membatalkan pesanan miliknya yang masih `pending`. Admin dapat menyelesaikan atau membatalkannya. Pembatalan mengembalikan stok sekali; penyelesaian tidak mengembalikan stok. Status terminal tidak dapat dipindahkan ke status lain.
+- Database `refood.db` memakai skema versi 5 dan foreign key. Migrasi menambahkan keranjang, pengelompokan transaksi, pengajuan pembatalan, dan ulasan. Pesanan lama tetap tampil sebagai pesanan satu menu dengan nomor yang sama.
+- Checkout dari keranjang membuat satu pesanan. Seluruh menu harus tersedia, belum kedaluwarsa, dan memiliki stok yang cukup. Penyimpanan pesanan dan pengurangan stok dilakukan dalam satu transaksi SQLite.
+- Pengguna dapat mengajukan pembatalan pesanan yang masih menunggu dengan alasan 10–500 karakter. Admin dapat menyetujui atau menolak. Persetujuan membatalkan seluruh pesanan dan mengembalikan stok sekali. Penolakan memerlukan alasan dan pesanan tetap diproses.
+- Setelah pesanan selesai, pembeli dapat menulis dan mengubah satu ulasan per menu melalui riwayat pesanan.
 - Pesanan menyimpan snapshot nama, gambar, penyedia, dan lokasi makanan, beserta jumlah dan total harga. Perubahan katalog sesudahnya tidak mengganti detail pesanan lama. Snapshot hasil migrasi mencerminkan katalog pada saat migrasi, bukan detail historis yang sebelumnya tidak disimpan.
 - Donasi baru berstatus `pending` dan belum muncul pada katalog pengguna. Persetujuan membuat makanan tersedia; penolakan atau pembatalan membuatnya tidak tersedia. Hanya donasi `pending` milik pengguna yang dapat diubah atau dibatalkan melalui riwayat. Foto lama tetap dipakai saat mengubah donasi.
 - Katalog menyaring status, stok positif, dan kedaluwarsa. Tanggal kedaluwarsa dianggap berlaku sampai akhir hari menurut waktu lokal perangkat; makanan tanpa tanggal diperbolehkan oleh katalog, tetapi donasi wajib memiliki tanggal valid.
@@ -69,7 +73,7 @@ Ganti `<android-device-id>` dengan ID dari `flutter devices`, misalnya `emulator
 
 ## Pengujian
 
-### Suite host: 44 test
+### Suite host
 
 ```bash
 flutter test
@@ -87,12 +91,12 @@ flutter test test/admin_regression_test.dart
 
 | Kelompok | Jumlah | Cakupan utama |
 | --- | ---: | --- |
-| `test/database_test.dart` | 19 | SQLite FFI dalam direktori sementara: schema/migrasi v3, profil, isolasi akun/path, alamat utama, sesi/pengaturan, snapshot, stok, pembatalan, donasi, kedaluwarsa, pesanan bersamaan, dan konsistensi moderasi admin |
-| `test/features_test.dart` | 19 | Widget/interaksi: kategori pada dua ukuran layar, pencarian, profil, alamat, pengaturan, pesanan/donasi, konfirmasi, bantuan, auth, logout, Activity, dan foto dengan picker palsu |
+| `test/database_test.dart` | 21 | SQLite FFI, migrasi, isolasi akun, snapshot, stok, checkout atomik, pengajuan pembatalan, ulasan, dan moderasi donasi |
+| `test/features_test.dart` | 21 | Kategori pada dua ukuran layar, pencarian, profil, pengaturan, keranjang, checkout, pembatalan, ulasan, donasi, autentikasi, dan Activity |
 | `test/widget_test.dart` | 1 | Smoke test aplikasi dan perpindahan splash/onboarding |
 | `test/admin_regression_test.dart` | 5 | Tambah/edit/hapus makanan, ACC/tolak donasi, kategori lama, nilai nullable, dan refresh tab |
 
-Suite fitur dan regresi admin: **44/44 lulus**. Test FFI dan widget tidak menggantikan pemeriksaan plugin Android asli atau QA manual seluruh layar/perangkat.
+Suite fitur dan regresi admin: **48/48 lulus**. Test FFI dan widget tidak menggantikan pemeriksaan plugin Android asli atau QA manual seluruh layar/perangkat.
 
 ### Integration test Android dengan SQLite native
 
@@ -191,14 +195,15 @@ Konfigurasi `android/app/build.gradle.kts` masih memakai **debug signing key unt
 ```text
 lib/
 ├── main.dart                         # startup, navigasi, katalog, detail, donasi
-├── database/database_helper.dart     # schema v4 dan operasi SQLite
+├── database/database_helper.dart     # skema v5 dan operasi SQLite
 ├── screens/
 │   ├── auth/                         # login, registrasi, widget auth
 │   ├── admin/admin_shell.dart        # dashboard dan pengelolaan lokal
+│   ├── cart/                         # keranjang dan tampilan ulasan
 │   └── profile/                      # profil, riwayat, alamat, pengaturan, FAQ
 ├── theme/app_theme.dart              # warna, tema, preferensi runtime
 └── widgets/local_food_image.dart     # gambar asset/base64 katalog
-test/                                # 44 test host
+test/                                # 48 test host
 integration_test/
 ├── local_flows_test.dart             # integration test Android native
 └── persistence_probe.dart            # APK diagnostik lintas proses/reboot

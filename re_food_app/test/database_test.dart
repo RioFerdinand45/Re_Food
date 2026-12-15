@@ -10,6 +10,7 @@ void main() {
   late Directory directory;
   late int userId;
   late int otherId;
+  late int adminId;
 
   String day(int offset) {
     final now = DateTime.now();
@@ -46,6 +47,8 @@ void main() {
     directory = await Directory.systemTemp.createTemp('refood_database_test_');
     DatabaseHelper.databasePathOverride = p.join(directory.path, 'test.db');
     final db = await helper.database;
+    adminId =
+        (await db.query('users', where: "role = 'admin'")).single['id'] as int;
     userId = await db.insert('users', {
       'name': 'Alice',
       'email': 'alice@example.com',
@@ -68,12 +71,12 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  test('fresh v4, concurrent opens, safe profile and existing auth APIs',
+  test('fresh v5, concurrent opens, safe profile and existing auth APIs',
       () async {
     await helper.closeDatabase();
     final handles = await Future.wait([helper.database, helper.database]);
     expect(identical(handles[0], handles[1]), isTrue);
-    expect(await handles.first.getVersion(), 4);
+    expect(await handles.first.getVersion(), 5);
     expect(await helper.checkDatabase(), isTrue);
     expect(await helper.getUser(-1), isNull);
     expect(
@@ -228,8 +231,14 @@ void main() {
     expect(transaction['total_price'], 25.0);
     expect((await helper.getAdminTransactions()).single['food_name'], 'Rice');
     expect(await helper.getTransactions(otherId), isEmpty);
-    await helper.updateTransactionStatus(
-        transactionId: transactionId, status: 'cancelled', userId: userId);
+    await helper.requestOrderCancellation(
+        orderId: transactionId, userId: userId, reason: 'Lokasi terlalu jauh.');
+    final request = (await helper.getTransactions(userId)).single;
+    await helper.decideOrderCancellation(
+        orderId: transactionId,
+        requestId: request['cancellation_id'] as int,
+        adminId: adminId,
+        approve: true);
     expect(await foodRow(id), containsPair('stock', 2));
     expect(await foodRow(id), containsPair('status', 'archived'));
     expect((await helper.getFoods()).any((row) => row['id'] == id), isFalse);
@@ -254,54 +263,157 @@ void main() {
     expect(row['food_location'], '');
   });
 
-  test('cancel restores stock once, enforces owner, terminal transitions fail',
+  test('group cancellation keeps stock reserved until approved, once',
       () async {
-    final id = await helper.insertFood(food(stock: 3));
-    final order =
-        await helper.createTransaction(userId: userId, foodId: id, quantity: 3);
+    final rice = await helper.insertFood(food(stock: 3));
+    final bread = await helper.insertFood({...food(stock: 4), 'name': 'Bread'});
+    await helper.addToCart(userId: userId, foodId: rice, quantity: 3);
+    await helper.addToCart(userId: userId, foodId: bread, quantity: 2);
+    final order = await helper.checkoutCart(userId);
+    expect(await helper.getAdminStatistics(), containsPair('transactions', 1));
+
+    Future<void> request(int owner, String reason) =>
+        helper.requestOrderCancellation(
+            orderId: order, userId: owner, reason: reason);
+    Future<int> latestRequest() async =>
+        (await helper.getTransactions(userId)).first['cancellation_id'] as int;
+
     await expectLater(
-        helper.updateTransactionStatus(
-            transactionId: order, status: 'cancelled', userId: otherId),
+        request(otherId, 'Alamat pengambilan terlalu jauh.'), throwsStateError);
+    await expectLater(request(userId, '  -  '), throwsStateError);
+    await request(userId, '  Alamat pengambilan terlalu jauh.  ');
+    final firstRequest = await latestRequest();
+    final rows = await helper.getTransactions(userId);
+    expect(rows.map((row) => row['checkout_id'] ?? row['id']),
+        everyElement(order));
+    expect(rows.map((row) => row['status']), everyElement('pending'));
+    expect(rows.map((row) => row['cancellation_reason']),
+        everyElement('Alamat pengambilan terlalu jauh.'));
+    expect(await foodRow(rice), containsPair('stock', 0));
+    expect(await foodRow(bread), containsPair('stock', 2));
+    await expectLater(helper.completeOrder(orderId: order, adminId: adminId),
         throwsStateError);
-    expect(await foodRow(id), containsPair('stock', 0));
-    await Future.wait([
-      helper.updateTransactionStatus(
-          transactionId: order, status: 'cancelled', userId: userId),
-      helper.updateTransactionStatus(
-          transactionId: order, status: 'cancelled', userId: userId),
-    ]);
-    expect(await foodRow(id), containsPair('stock', 3));
-    expect(await foodRow(id), containsPair('status', 'available'));
+    await expectLater(
+        helper.decideOrderCancellation(
+            orderId: order,
+            requestId: firstRequest,
+            adminId: userId,
+            approve: true),
+        throwsStateError);
+    await expectLater(
+        request(userId, 'Pesanan tidak bisa diambil.'), throwsStateError);
+
+    await helper.decideOrderCancellation(
+        orderId: order,
+        requestId: firstRequest,
+        adminId: adminId,
+        approve: false,
+        note: 'Pesanan sudah disiapkan.');
+    final rejected = (await helper.getTransactions(userId)).first;
+    expect(rejected, containsPair('cancellation_status', 'rejected'));
+    expect(rejected,
+        containsPair('cancellation_admin_note', 'Pesanan sudah disiapkan.'));
+    expect(await foodRow(rice), containsPair('stock', 0));
+    await request(userId, 'Saya harus pulang karena keadaan darurat.');
+    final secondRequest = await latestRequest();
+    expect(secondRequest, isNot(firstRequest));
+    await expectLater(
+        helper.decideOrderCancellation(
+            orderId: order,
+            requestId: firstRequest,
+            adminId: adminId,
+            approve: true),
+        throwsStateError);
+    Future<void> approve() => helper.decideOrderCancellation(
+        orderId: order,
+        requestId: secondRequest,
+        adminId: adminId,
+        approve: true);
+    await Future.wait([approve(), approve()]);
     await helper.closeDatabase();
-    await helper.updateTransactionStatus(
-        transactionId: order, status: 'cancelled', userId: userId);
-    expect(await foodRow(id), containsPair('stock', 3));
+    await approve();
+    expect(await foodRow(rice),
+        allOf(containsPair('stock', 3), containsPair('status', 'available')));
+    expect(await foodRow(bread), containsPair('stock', 4));
+    final cancelled = await helper.getTransactions(userId);
+    expect(cancelled.map((row) => row['status']), everyElement('cancelled'));
+    expect(cancelled.map((row) => row['cancellation_status']),
+        everyElement('approved'));
+    await expectLater(request(userId, 'Saya tidak bisa mengambil pesanan.'),
+        throwsStateError);
+    await expectLater(helper.completeOrder(orderId: order, adminId: adminId),
+        throwsStateError);
+  });
+
+  test('cart checkout is account-scoped and atomic against stale cart or stock',
+      () async {
+    final rice = await helper.insertFood(food(stock: 4));
+    final bread = await helper.insertFood({...food(stock: 2), 'name': 'Bread'});
+    await helper.addToCart(userId: userId, foodId: rice, quantity: 1);
+    await helper.addToCart(userId: userId, foodId: rice, quantity: 1);
+    await helper.addToCart(userId: userId, foodId: bread, quantity: 2);
+    await helper.addToCart(userId: otherId, foodId: rice, quantity: 1);
+    await helper.closeDatabase();
+    expect(
+        (await helper.getCart(userId)).map((row) => row['quantity']), [2, 2]);
     await expectLater(
-        helper.updateTransactionStatus(
-            transactionId: order, status: 'completed', userId: userId),
+        helper.checkoutCart(userId, expectedQuantities: {rice: 1, bread: 2}),
         throwsStateError);
     await expectLater(
-        helper.updateTransactionStatus(
-            transactionId: order, status: 'cancelled', userId: otherId),
-        throwsStateError);
-    final completed =
+        helper.checkoutCart(userId, expectedTotal: 100), throwsStateError);
+    await helper.createTransaction(userId: otherId, foodId: bread, quantity: 1);
+    await expectLater(helper.checkoutCart(userId), throwsException);
+    expect(await helper.getTransactions(userId), isEmpty);
+    expect(await foodRow(rice), containsPair('stock', 4));
+    expect(await helper.getCart(userId), hasLength(2));
+
+    await helper.setCartQuantity(userId: userId, foodId: bread, quantity: 1);
+    final confirmed = await helper.checkoutCart(userId,
+        expectedQuantities: {rice: 2, bread: 1}, expectedTotal: 37.5);
+    final rows = await helper.getTransactions(userId);
+    expect(rows.map((row) => row['checkout_id'] ?? row['id']),
+        [confirmed, confirmed]);
+    expect(rows.map((row) => row['total_price']), [12.5, 25.0]);
+    expect(await helper.getCart(userId), isEmpty);
+    expect((await helper.getCart(otherId)).single['quantity'], 1);
+    expect(await foodRow(rice), containsPair('stock', 2));
+    expect(await foodRow(bread), containsPair('stock', 0));
+    await expectLater(helper.checkoutCart(userId), throwsStateError);
+  });
+
+  test('only verified buyers can leave and edit one review per food', () async {
+    final id = await helper.insertFood(food());
+    final order =
         await helper.createTransaction(userId: userId, foodId: id, quantity: 1);
-    await helper.updateTransactionStatus(
-        transactionId: completed, status: 'completed');
-    await helper.updateTransactionStatus(
-        transactionId: completed, status: 'completed');
-    await expectLater(
-        helper.updateTransactionStatus(
-            transactionId: completed, status: 'cancelled'),
+    Future<void> review(int owner, int rating, String text) =>
+        helper.saveFoodReview(
+            transactionId: order, userId: owner, rating: rating, comment: text);
+    await expectLater(review(userId, 4, 'Terima kasih.'), throwsStateError);
+    await expectLater(helper.completeOrder(orderId: order, adminId: otherId),
         throwsStateError);
-    expect(await foodRow(id), containsPair('stock', 2));
+    await helper.completeOrder(orderId: order, adminId: adminId);
+    await helper.completeOrder(orderId: order, adminId: adminId);
+    await expectLater(review(otherId, 5, 'Bukan pembeli.'), throwsStateError);
+    await expectLater(review(userId, 6, 'Di luar batas.'), throwsStateError);
+    await review(userId, 4, 'Terima kasih.');
+    await review(userId, 5, '  Makanannya segar. ');
+    await helper.closeDatabase();
+
+    final public = (await helper.getFoodReviews(id)).single;
+    expect(public, containsPair('reviewer_name', 'Alice'));
+    expect(public, containsPair('rating', 5));
+    expect(public, containsPair('comment', 'Makanannya segar.'));
+    expect(public.containsKey('email'), isFalse);
+    final history = (await helper.getTransactions(userId)).single;
+    expect(history, containsPair('review_rating', 5));
+    expect(history, containsPair('review_comment', 'Makanannya segar.'));
     await expectLater(
-        helper.updateTransactionStatus(
-            transactionId: completed, status: 'pending'),
-        throwsArgumentError);
-    await expectLater(
-        helper.updateTransactionStatus(transactionId: -1, status: 'cancelled'),
+        helper.requestOrderCancellation(
+            orderId: order,
+            userId: userId,
+            reason: 'Saya tidak bisa mengambil pesanan.'),
         throwsStateError);
+    expect(await foodRow(id), containsPair('stock', 3));
   });
 
   test('expiry is end-of-day, listing hides invalid or depleted foods',
@@ -745,7 +857,7 @@ void main() {
     final oldTransactions = await legacy.query('transactions');
     await legacy.close();
     final migrated = await helper.database;
-    expect(await migrated.getVersion(), 4);
+    expect(await migrated.getVersion(), 5);
     expect(await helper.checkDatabase(), isTrue);
     expect(await migrated.query('users', where: 'id = 41'), oldUsers);
     expect(await migrated.query('foods'), oldFoods);
@@ -758,6 +870,8 @@ void main() {
     expect(transaction['food_image_snapshot'], 'rice.png');
     expect(transaction['food_seller_snapshot'], 'Kitchen');
     expect(transaction['food_location_snapshot'], 'Jakarta');
+    expect(transaction['checkout_id'], isNull);
+    expect(await helper.getCart(41), isEmpty);
     expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
     expect(await helper.getUserSettings(41), containsPair('remember_login', 1));
     await helper.saveAddress(

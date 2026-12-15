@@ -10,6 +10,8 @@ import 'screens/auth/login_screen.dart';
 import 'screens/auth/register_screen.dart';
 import 'screens/admin/admin_shell.dart';
 import 'screens/auth/auth_widgets.dart';
+import 'screens/cart/cart_page.dart';
+import 'screens/cart/food_reviews.dart';
 import 'screens/profile/profile_pages.dart';
 import 'screens/profile/local_activity_page.dart';
 import 'widgets/local_food_image.dart';
@@ -271,7 +273,6 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int index = 0;
-  int activityRefreshKey = 0;
   late Map<String, dynamic> currentUser = Map.from(widget.user);
 
   Future<void> logout() async {
@@ -287,8 +288,8 @@ class _MainShellState extends State<MainShell> {
   }
 
   List<Widget> get pages => [
-        HomeScreen(user: currentUser),
-        ExploreScreen(user: currentUser),
+        HomeScreen(user: currentUser, onCheckout: _openActivity),
+        ExploreScreen(user: currentUser, onCheckout: _openActivity),
         DonateScreen(user: currentUser),
         LocalActivityPage(userId: currentUser['id'] as int),
         ProfileHub(
@@ -297,22 +298,15 @@ class _MainShellState extends State<MainShell> {
             onUserChanged: (value) => setState(() => currentUser = value)),
       ];
 
+  void _openActivity() => setState(() => index = 3);
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: pages[index],
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: index,
-        onTap: (value) {
-          setState(() {
-            index = value;
-
-            // Muat ulang Activity setiap kali tab dibuka.
-            if (value == 3) {
-              activityRefreshKey++;
-            }
-          });
-        },
+        onTap: (value) => setState(() => index = value),
         type: BottomNavigationBarType.fixed,
         items: const [
           BottomNavigationBarItem(
@@ -343,8 +337,9 @@ class _MainShellState extends State<MainShell> {
 
 class HomeScreen extends StatefulWidget {
   final Map<String, dynamic> user;
+  final VoidCallback? onCheckout;
 
-  const HomeScreen({super.key, required this.user});
+  const HomeScreen({super.key, required this.user, this.onCheckout});
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -372,15 +367,35 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> openExplore([String category = 'Semua']) async {
-    await Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => Scaffold(
-              appBar: AppBar(title: const Text('Jelajahi makanan')),
-              body: ExploreScreen(user: widget.user, initialCategory: category),
-            )));
-    if (mounted)
-      setState(() {
-        foodsFuture = loadFoods();
-      });
+    final checkedOut = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (routeContext) => Scaffold(
+          appBar: AppBar(title: const Text('Jelajahi makanan')),
+          body: ExploreScreen(
+            user: widget.user,
+            initialCategory: category,
+            onCheckout: () => Navigator.pop(routeContext, true),
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (checkedOut == true) {
+      _checkoutComplete();
+    } else {
+      _refreshFoods();
+    }
+  }
+
+  void _refreshFoods() {
+    setState(() {
+      foodsFuture = loadFoods();
+    });
+  }
+
+  void _checkoutComplete() {
+    _refreshFoods();
+    widget.onCheckout?.call();
   }
 
   Future<List<Food>> loadFoods() async {
@@ -410,21 +425,27 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: TextStyle(
                     fontSize: 21, fontWeight: FontWeight.bold, color: ink),
               ),
-              const Spacer(),
-              Flexible(
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
                   child: TextButton.icon(
-                onPressed: () async {
-                  await Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) =>
-                          AddressesPage(userId: widget.user['id'] as int)));
-                  await loadLocation();
-                },
-                icon: const Icon(Icons.location_on_outlined, size: 18),
-                label: Text(homeLocation,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12)),
-              )),
+                    onPressed: () async {
+                      await Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) =>
+                              AddressesPage(userId: widget.user['id'] as int)));
+                      await loadLocation();
+                    },
+                    icon: const Icon(Icons.location_on_outlined, size: 18),
+                    label: Text(homeLocation,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12)),
+                  ),
+                ),
+              ),
+              _CartButton(
+                  userId: widget.user['id'] as int,
+                  onCheckout: _checkoutComplete),
             ]),
             const SizedBox(height: 30),
             Text(
@@ -533,9 +554,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: FoodCard(
                         food: foodList[i],
                         userId: widget.user['id'] as int,
-                        onReturn: () => setState(() {
-                          foodsFuture = loadFoods();
-                        }),
+                        onReturn: _refreshFoods,
+                        onCheckout: _checkoutComplete,
                       ),
                     ),
                   );
@@ -602,9 +622,13 @@ class CategoryTile extends StatelessWidget {
 class ExploreScreen extends StatefulWidget {
   final Map<String, dynamic> user;
   final String initialCategory;
+  final VoidCallback? onCheckout;
 
   const ExploreScreen(
-      {super.key, required this.user, this.initialCategory = 'Semua'});
+      {super.key,
+      required this.user,
+      this.initialCategory = 'Semua',
+      this.onCheckout});
 
   @override
   State<ExploreScreen> createState() => _ExploreScreenState();
@@ -633,13 +657,29 @@ class _ExploreScreenState extends State<ExploreScreen> {
     return foodList;
   }
 
+  void _refreshFoods() {
+    setState(() {
+      foodsFuture = loadFoods();
+    });
+  }
+
+  void _checkoutComplete() {
+    _refreshFoods();
+    widget.onCheckout?.call();
+  }
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          const SectionTitle('Jelajahi makanan'),
+          Row(children: [
+            const Expanded(child: SectionTitle('Jelajahi makanan')),
+            _CartButton(
+                userId: widget.user['id'] as int,
+                onCheckout: _checkoutComplete),
+          ]),
           const SizedBox(height: 7),
           const Text(
             'Temukan makanan baik di dekatmu.',
@@ -748,9 +788,8 @@ class _ExploreScreenState extends State<ExploreScreen> {
                 itemBuilder: (context, i) => FoodCard(
                   food: filtered[i],
                   userId: widget.user['id'] as int,
-                  onReturn: () => setState(() {
-                    foodsFuture = loadFoods();
-                  }),
+                  onReturn: _refreshFoods,
+                  onCheckout: _checkoutComplete,
                 ),
               );
             },
@@ -761,28 +800,66 @@ class _ExploreScreenState extends State<ExploreScreen> {
   }
 }
 
+class _CartButton extends StatelessWidget {
+  const _CartButton({
+    required this.userId,
+    required this.onCheckout,
+    this.enabled = true,
+  });
+
+  final int userId;
+  final VoidCallback onCheckout;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        icon: const Icon(Icons.shopping_cart_outlined),
+        tooltip: 'Keranjang',
+        onPressed: !enabled
+            ? null
+            : () async {
+                final orderId = await Navigator.of(context).push<int>(
+                  MaterialPageRoute(
+                    builder: (_) => CartPage(userId: userId),
+                  ),
+                );
+                if (context.mounted && orderId != null) onCheckout();
+              },
+      );
+}
+
 class FoodCard extends StatelessWidget {
   final Food food;
   final int userId;
   final VoidCallback? onReturn;
+  final VoidCallback? onCheckout;
 
   const FoodCard({
     super.key,
     required this.food,
     required this.userId,
     this.onReturn,
+    this.onCheckout,
   });
 
   @override
   Widget build(BuildContext context) => InkWell(
         borderRadius: BorderRadius.circular(17),
         onTap: () async {
-          await Navigator.of(context).push(MaterialPageRoute(
+          final checkedOut = await Navigator.of(context).push<bool>(
+            MaterialPageRoute(
               builder: (_) => FoodDetailScreen(
-                    food: food,
-                    userId: userId,
-                  )));
-          onReturn?.call();
+                food: food,
+                userId: userId,
+              ),
+            ),
+          );
+          if (!context.mounted) return;
+          if (checkedOut == true && onCheckout != null) {
+            onCheckout!();
+          } else {
+            onReturn?.call();
+          }
         },
         child: Container(
           decoration: BoxDecoration(
@@ -861,10 +938,38 @@ class FoodDetailScreen extends StatefulWidget {
 
 class _FoodDetailScreenState extends State<FoodDetailScreen> {
   bool isLoading = false;
+  bool _addingToCart = false;
   int quantity = 1;
 
+  bool get _busy => isLoading || _addingToCart;
+
+  Future<void> _addToCart() async {
+    if (_busy) return;
+    setState(() => _addingToCart = true);
+    try {
+      await DatabaseHelper.instance.addToCart(
+        userId: widget.userId,
+        foodId: widget.food.id,
+        quantity: quantity,
+      );
+      if (mounted) {
+        showMsg(context, '${widget.food.name} ditambahkan ke keranjang.');
+      }
+    } catch (error) {
+      if (!mounted) return;
+      showMsg(
+        context,
+        error is StateError
+            ? error.message.toString()
+            : 'Gagal menambahkan makanan ke keranjang. Coba lagi.',
+      );
+    } finally {
+      if (mounted) setState(() => _addingToCart = false);
+    }
+  }
+
   Future<void> _pesanMakanan() async {
-    if (isLoading) return;
+    if (_busy) return;
     final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -922,23 +1027,39 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final food = widget.food;
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return Scaffold(
       body: Column(
         children: [
           SizedBox(
-            height: 310,
+            height: (MediaQuery.sizeOf(context).height * .31)
+                .clamp(100.0, 310.0)
+                .toDouble(),
             width: double.infinity,
             child: Stack(
               fit: StackFit.expand,
               children: [
                 LocalFoodImage(food.image),
                 Positioned(
-                  top: 45,
+                  top: topInset + 10,
                   left: 20,
                   child: CircleIcon(
                     icon: Icons.arrow_back,
                     onTap: () => Navigator.pop(context),
+                  ),
+                ),
+                Positioned(
+                  top: topInset + 10,
+                  right: 20,
+                  child: Material(
+                    color: Colors.white,
+                    shape: const CircleBorder(),
+                    child: _CartButton(
+                      userId: widget.userId,
+                      enabled: !_busy,
+                      onCheckout: () => Navigator.pop(context, true),
+                    ),
                   ),
                 ),
               ],
@@ -995,14 +1116,14 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
                 Row(children: [
                   const Expanded(child: Text('Jumlah paket')),
                   IconButton(
-                      onPressed: !isLoading && quantity > 1
+                      onPressed: !_busy && quantity > 1
                           ? () => setState(() => quantity--)
                           : null,
                       tooltip: 'Kurangi jumlah',
                       icon: const Icon(Icons.remove)),
                   Text('$quantity'),
                   IconButton(
-                      onPressed: !isLoading && quantity < food.stock
+                      onPressed: !_busy && quantity < food.stock
                           ? () => setState(() => quantity++)
                           : null,
                       tooltip: 'Tambah jumlah',
@@ -1018,19 +1139,36 @@ class _FoodDetailScreenState extends State<FoodDetailScreen> {
                   icon: Icons.restaurant_outlined,
                   text: 'Makanan siap dikonsumsi',
                 ),
+                const SizedBox(height: 24),
+                const SectionTitle('Ulasan pembeli'),
+                const SizedBox(height: 8),
+                FoodReviews(foodId: food.id),
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
-            child: PrimaryButton(
-              label: food.stock <= 0
-                  ? 'Stok habis'
-                  : isLoading
-                      ? 'Memproses pesanan...'
-                      : 'Pesan $quantity paket · Rp ${(food.priceValue * quantity).toStringAsFixed(0)}',
-              enabled: !isLoading && food.stock > 0,
-              onPressed: _pesanMakanan,
+          SafeArea(
+            top: false,
+            minimum: const EdgeInsets.fromLTRB(20, 6, 20, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: !_busy && food.stock > 0 ? _addToCart : null,
+                  icon: const Icon(Icons.add_shopping_cart),
+                  label: Text(
+                      _addingToCart ? 'Menambahkan...' : 'Tambah ke keranjang'),
+                ),
+                const SizedBox(height: 4),
+                PrimaryButton(
+                  label: food.stock <= 0
+                      ? 'Stok habis'
+                      : isLoading
+                          ? 'Memproses pesanan...'
+                          : 'Pesan $quantity paket · Rp ${(food.priceValue * quantity).toStringAsFixed(0)}',
+                  enabled: !_busy && food.stock > 0,
+                  onPressed: _pesanMakanan,
+                ),
+              ],
             ),
           ),
         ],
