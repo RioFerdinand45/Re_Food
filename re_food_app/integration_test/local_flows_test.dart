@@ -111,6 +111,8 @@ Future<void> _verifyMarker(Map<String, dynamic> marker) async {
   expect(completed, containsPair('status', 'completed'));
   expect(completed, containsPair('quantity', 2));
   expect(completed, containsPair('total_price', 5000.0));
+  expect(completed, containsPair('review_rating', 5));
+  expect(cancelled, containsPair('cancellation_status', 'approved'));
 }
 
 void main() {
@@ -282,28 +284,42 @@ void main() {
       'location': 'Changed location',
       'image': 'assets/images/meal.png'
     });
-    await _db.updateTransactionStatus(
-        transactionId: cancelledOrderId, status: 'cancelled', userId: userId);
-    await _db.updateTransactionStatus(
-        transactionId: cancelledOrderId, status: 'cancelled', userId: userId);
+    final adminId = (await database.query('users', where: "role = 'admin'"))
+        .single['id'] as int;
+    await _db.requestOrderCancellation(
+        orderId: cancelledOrderId,
+        userId: userId,
+        reason: 'Saya tidak bisa mengambil pesanan.');
+    expect(await _food(foodId),
+        allOf(containsPair('stock', 0), containsPair('status', 'sold_out')));
+    final request = (await _db.getTransactions(userId)).single;
+    Future<void> approve() => _db.decideOrderCancellation(
+        orderId: cancelledOrderId,
+        requestId: request['cancellation_id'] as int,
+        adminId: adminId,
+        approve: true);
+    await approve();
+    await approve();
     expect(await _food(foodId),
         allOf(containsPair('stock', 5), containsPair('status', 'available')));
     await expectLater(
-        _db.updateTransactionStatus(
-            transactionId: cancelledOrderId,
-            status: 'completed',
-            userId: userId),
+        _db.completeOrder(orderId: cancelledOrderId, adminId: adminId),
         throwsStateError);
     await _db.updateFood(foodId, {'image': image});
-    final completedOrderId = await _db.createTransaction(
-        userId: userId, foodId: foodId, quantity: 2);
-    await _db.updateTransactionStatus(
-        transactionId: completedOrderId, status: 'completed', userId: userId);
+    await _db.addToCart(userId: userId, foodId: foodId, quantity: 2);
+    final completedOrderId = await _db.checkoutCart(userId);
+    expect(await _db.getCart(userId), isEmpty);
+    await _db.completeOrder(orderId: completedOrderId, adminId: adminId);
+    await _db.saveFoodReview(
+        transactionId: completedOrderId,
+        userId: userId,
+        rating: 5,
+        comment: 'Roti masih segar.');
     await expectLater(
-        _db.updateTransactionStatus(
-            transactionId: completedOrderId,
-            status: 'cancelled',
-            userId: userId),
+        _db.requestOrderCancellation(
+            orderId: completedOrderId,
+            userId: userId,
+            reason: 'Saya tidak bisa mengambil pesanan.'),
         throwsStateError);
 
     final marker = <String, dynamic>{

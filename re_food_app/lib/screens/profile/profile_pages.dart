@@ -145,7 +145,7 @@ class _ProfileHubState extends State<ProfileHub> {
             _menu(
                 Icons.fact_check_outlined,
                 'Kelola pesanan',
-                'Selesaikan atau batalkan pesanan pengguna',
+                'Selesaikan pesanan dan tinjau pengajuan pembatalan',
                 () => _open(OrderHistoryPage(userId: _userId, admin: true))),
           _menu(
               Icons.volunteer_activism_outlined,
@@ -378,86 +378,523 @@ class _OrderHistoryPageState extends _RecordsState<OrderHistoryPage> {
       ? _db.getAdminTransactions()
       : _db.getTransactions(widget.userId);
 
-  Future<void> _update(Map<String, dynamic> row, String status) async {
+  Future<void> _complete(_Order order) async {
     if (busy) return;
-    final complete = status == 'completed';
     final confirmed = await _confirm(
       context,
-      title: complete ? 'Selesaikan pesanan?' : 'Batalkan pesanan?',
-      message: complete
-          ? 'Pastikan makanan pada pesanan #${row['id']} sudah diambil. Status ini tidak dapat diubah kembali.'
-          : 'Pesanan #${row['id']} akan dibatalkan dan stok dikembalikan. Tindakan ini tidak dapat dibatalkan.',
-      action: complete ? 'Selesaikan pesanan' : 'Batalkan pesanan',
+      title: 'Selesaikan pesanan?',
+      message: 'Pastikan semua menu pada pesanan #${order.id} sudah diambil.',
+      action: 'Selesaikan pesanan',
     );
     if (!mounted || !confirmed) return;
     await mutate(
-      () => _db.updateTransactionStatus(
-        transactionId: (row['id'] as num).toInt(),
-        status: status,
-        userId: widget.admin ? null : widget.userId,
-      ),
-      complete ? 'Pesanan selesai.' : 'Pesanan dibatalkan.',
+      () => _db.completeOrder(orderId: order.id, adminId: widget.userId),
+      'Pesanan selesai.',
     );
   }
 
-  void _details(Map<String, dynamic> row) {
-    _showDetails(context, title: 'Pesanan #${row['id']}', row: row, details: [
-      if (widget.admin) ...[
-        _DetailRow(label: 'Pemesan', value: _text(row['user_name'])),
-        _DetailRow(label: 'Email', value: _text(row['user_email'])),
-      ],
-      _DetailRow(label: 'Jumlah', value: '${row['quantity']} porsi'),
-      _DetailRow(label: 'Total', value: _rupiah(row['total_price'])),
-      _DetailRow(label: 'Dibuat', value: _date(row['created_at'], time: true)),
-      _DetailRow(label: 'Penyedia', value: _text(row['food_seller'])),
-      _DetailRow(
-          label: 'Lokasi pengambilan', value: _text(row['food_location'])),
-      const SizedBox(height: 12),
-      const Text(
-          'Pesanan diambil di lokasi penyedia, bukan dikirim ke alamat tersimpan.'),
-    ]);
+  Future<void> _requestCancellation(_Order order) async {
+    if (busy) return;
+    final reason = await _askForReason(
+      context,
+      title: 'Ajukan pembatalan',
+      message:
+          'Admin akan meninjau alasan pembatalan untuk semua menu di pesanan #${order.id}.',
+      label: 'Alasan pembatalan',
+      hint: 'Contoh: Saya berhalangan mengambil pesanan di lokasi penyedia.',
+      action: 'Kirim pengajuan',
+    );
+    if (!mounted || reason == null) return;
+    await mutate(
+      () => _db.requestOrderCancellation(
+        orderId: order.id,
+        userId: widget.userId,
+        reason: reason,
+      ),
+      'Pengajuan pembatalan dikirim ke admin.',
+    );
+  }
+
+  Future<void> _decideCancellation(_Order order,
+      {required bool approve}) async {
+    if (busy) return;
+    final requestId = order.first['cancellation_id'] as int;
+    final reason = _text(order.first['cancellation_reason']);
+    String? note;
+    if (approve) {
+      final confirmed = await _confirm(
+        context,
+        title: 'Setujui pembatalan?',
+        message:
+            'Semua menu di pesanan #${order.id} akan dibatalkan dan stoknya dikembalikan.\n\nAlasan pemesan\n$reason',
+        action: 'Setujui pembatalan',
+      );
+      if (!mounted || !confirmed) return;
+    } else {
+      note = await _askForReason(
+        context,
+        title: 'Tolak pembatalan?',
+        message:
+            'Pesanan #${order.id} akan tetap diproses. Alasan penolakan dapat dibaca pemesan.\n\nAlasan pemesan\n$reason',
+        label: 'Alasan penolakan',
+        hint:
+            'Contoh: Pesanan sudah disiapkan dan pengambilan sudah disepakati.',
+        action: 'Tolak pengajuan',
+      );
+      if (!mounted || note == null) return;
+    }
+    await mutate(
+      () => _db.decideOrderCancellation(
+        orderId: order.id,
+        requestId: requestId,
+        adminId: widget.userId,
+        approve: approve,
+        note: note,
+      ),
+      approve ? 'Pembatalan disetujui.' : 'Pengajuan pembatalan ditolak.',
+    );
+  }
+
+  Future<void> _review(Map<String, dynamic> item) async {
+    if (busy) return;
+    final review = await showDialog<(int, String)>(
+      context: context,
+      builder: (_) => _ReviewDialog(
+        foodName: _text(item['food_name'], 'Makanan'),
+        rating: (item['review_rating'] as num?)?.toInt(),
+        comment: _text(item['review_comment'], ''),
+      ),
+    );
+    if (!mounted || review == null) return;
+    await mutate(
+      () => _db.saveFoodReview(
+        transactionId: item['id'] as int,
+        userId: widget.userId,
+        rating: review.$1,
+        comment: review.$2,
+      ),
+      'Ulasan disimpan.',
+    );
+  }
+
+  Future<void> _details(_Order order) async {
+    final itemToReview = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Pesanan #${order.id}'),
+        scrollable: true,
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _StatusBadge(status: order.displayStatus),
+              const SizedBox(height: 16),
+              if (widget.admin) ...[
+                _DetailRow(
+                    label: 'Pemesan', value: _text(order.first['user_name'])),
+                _DetailRow(
+                    label: 'Email', value: _text(order.first['user_email'])),
+              ],
+              _DetailRow(label: 'Total', value: _rupiah(order.total)),
+              _DetailRow(
+                  label: 'Dibuat',
+                  value: _date(order.first['created_at'], time: true)),
+              if (order.cancellationStatus != null) ...[
+                _OrderCancellationDetails(order: order, full: true),
+                const Divider(height: 24),
+              ],
+              for (final item in order.items) ...[
+                _OrderMenuDetails(
+                  item: item,
+                  onReview:
+                      !widget.admin && !busy && order.status == 'completed'
+                          ? () => Navigator.of(context).pop(item)
+                          : null,
+                ),
+                if (item != order.items.last) const Divider(height: 24),
+              ],
+              const SizedBox(height: 8),
+              const Text('Ambil setiap menu di lokasi penyedianya.'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Tutup'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || itemToReview == null) return;
+    await _review(itemToReview);
+  }
+
+  List<Widget> _actions(_Order order) {
+    if (order.status == 'pending') {
+      if (order.cancellationStatus == 'pending') {
+        if (!widget.admin) return const [];
+        return [
+          FilledButton(
+            onPressed:
+                busy ? null : () => _decideCancellation(order, approve: true),
+            child: const Text('Setujui pembatalan'),
+          ),
+          OutlinedButton(
+            onPressed:
+                busy ? null : () => _decideCancellation(order, approve: false),
+            child: const Text('Tolak pembatalan'),
+          ),
+        ];
+      }
+      if (widget.admin) {
+        return [
+          FilledButton.icon(
+            onPressed: busy ? null : () => _complete(order),
+            icon: const Icon(Icons.check),
+            label: const Text('Selesaikan'),
+          ),
+        ];
+      }
+      return [
+        OutlinedButton(
+          onPressed: busy ? null : () => _requestCancellation(order),
+          child: const Text('Ajukan pembatalan'),
+        ),
+      ];
+    }
+    if (widget.admin || order.status != 'completed') return const [];
+    final singleItem = order.items.length == 1;
+    return [
+      OutlinedButton.icon(
+        onPressed: busy
+            ? null
+            : () => singleItem ? _review(order.first) : _details(order),
+        icon: const Icon(Icons.star_outline),
+        label: Text(singleItem ? _reviewLabel(order.first) : 'Beri ulasan'),
+      ),
+    ];
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: theme.canvas,
-      appBar: widget.admin
-          ? null
-          : AppBar(
-              title: Text(widget.admin ? 'Kelola pesanan' : 'Riwayat pesanan')),
-      body: _HistoryBody(
-        rows: rows,
+      appBar:
+          widget.admin ? null : AppBar(title: const Text('Riwayat pesanan')),
+      body: _HistoryBody<_Order>(
+        rows: _Order.group(rows),
         loading: loading,
         busy: busy,
         error: error,
         status: _status,
-        statuses: const ['pending', 'completed', 'cancelled'],
+        statuses: const [
+          'pending',
+          'cancellation_pending',
+          'completed',
+          'cancelled',
+          'cancellation_rejected',
+        ],
+        matchesStatus: (order, status) => order.matchesStatus(status),
         onStatus: (value) => setState(() => _status = value),
         onRefresh: reload,
         empty: 'Belum ada pesanan.',
-        buildRecord: (row) => _RecordCard(
-          row: row,
-          subtitle: '${row['quantity']} porsi • ${_rupiah(row['total_price'])}',
-          onDetails: () => _details(row),
-          actions: row['status'] == 'pending'
-              ? [
-                  if (widget.admin)
-                    FilledButton.icon(
-                      onPressed: busy ? null : () => _update(row, 'completed'),
-                      icon: const Icon(Icons.check),
-                      label: const Text('Selesaikan'),
-                    ),
-                  OutlinedButton(
-                    onPressed: busy ? null : () => _update(row, 'cancelled'),
-                    child: const Text('Batalkan'),
-                  ),
-                ]
-              : const [],
+        buildRecord: (order) => _RecordCard(
+          row: order.cardRow,
+          subtitle: '${order.quantity} porsi • ${_rupiah(order.total)}',
+          statusDetails: order.cancellationStatus == null
+              ? null
+              : _OrderCancellationDetails(order: order),
+          onDetails: () => _details(order),
+          actions: _actions(order),
         ),
       ),
     );
   }
+}
+
+class _Order {
+  const _Order(this.id, this.items);
+
+  final int id;
+  final List<Map<String, dynamic>> items;
+
+  Map<String, dynamic> get first => items.first;
+  String get status => first['status'] as String;
+  String? get cancellationStatus => first['cancellation_status'] as String?;
+  String get displayStatus =>
+      cancellationStatus == 'pending' ? 'cancellation_pending' : status;
+  int get quantity =>
+      items.fold(0, (sum, item) => sum + (item['quantity'] as int));
+  num get total =>
+      items.fold(0, (sum, item) => sum + (item['total_price'] as num));
+
+  Map<String, dynamic> get cardRow => {
+        ...first,
+        'id': id,
+        'status': displayStatus,
+        if (items.length > 1)
+          'food_name':
+              '${_text(first['food_name'], 'Makanan')} + ${items.length - 1} menu',
+      };
+
+  bool matchesStatus(String filter) => switch (filter) {
+        'cancellation_pending' => cancellationStatus == 'pending',
+        'cancellation_rejected' => cancellationStatus == 'rejected',
+        'pending' => status == filter && cancellationStatus != 'pending',
+        _ => status == filter,
+      };
+
+  static List<_Order> group(List<Map<String, dynamic>> rows) {
+    final groups = <int, List<Map<String, dynamic>>>{};
+    for (final row in rows.reversed) {
+      final id = (row['checkout_id'] ?? row['id']) as int;
+      groups.putIfAbsent(id, () => []).add(row);
+    }
+    return [
+      for (final entry in groups.entries.toList().reversed)
+        _Order(entry.key, entry.value),
+    ];
+  }
+}
+
+class _OrderCancellationDetails extends StatelessWidget {
+  const _OrderCancellationDetails({required this.order, this.full = false});
+
+  final _Order order;
+  final bool full;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = order.cancellationStatus;
+    final reason = _text(order.first['cancellation_reason'], '');
+    final note = _text(order.first['cancellation_admin_note'], '');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (status != 'pending')
+          Text(
+            status == 'approved'
+                ? 'Pembatalan disetujui'
+                : 'Pembatalan ditolak',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+        if (reason.isNotEmpty)
+          Text('Alasan pembatalan: $reason',
+              maxLines: full ? null : 2,
+              overflow: full ? null : TextOverflow.ellipsis),
+        if (note.isNotEmpty)
+          Text('Catatan admin: $note',
+              maxLines: full ? null : 2,
+              overflow: full ? null : TextOverflow.ellipsis),
+      ],
+    );
+  }
+}
+
+class _OrderMenuDetails extends StatelessWidget {
+  const _OrderMenuDetails({required this.item, this.onReview});
+
+  final Map<String, dynamic> item;
+  final VoidCallback? onReview;
+
+  @override
+  Widget build(BuildContext context) {
+    final rating = item['review_rating'];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 60,
+              child: _FoodImage(value: item['food_image'], height: 60),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_text(item['food_name'], 'Makanan'),
+                      style: Theme.of(context).textTheme.titleMedium),
+                  Text(
+                      '${item['quantity']} porsi • ${_rupiah(item['total_price'])}'),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        _DetailRow(label: 'Penyedia', value: _text(item['food_seller'])),
+        _DetailRow(
+          label: 'Lokasi pengambilan',
+          value: _text(item['food_location']),
+        ),
+        if (onReview != null) ...[
+          if (rating != null) Text('Ulasan Anda: $rating/5'),
+          OutlinedButton(
+            onPressed: onReview,
+            child: Text(_reviewLabel(item)),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+String _reviewLabel(Map<String, dynamic> item) =>
+    item['review_rating'] == null ? 'Tulis ulasan' : 'Edit ulasan';
+
+class _ReviewDialog extends StatefulWidget {
+  const _ReviewDialog({
+    required this.foodName,
+    required this.rating,
+    required this.comment,
+  });
+
+  final String foodName;
+  final int? rating;
+  final String comment;
+
+  @override
+  State<_ReviewDialog> createState() => _ReviewDialogState();
+}
+
+class _ReviewDialogState extends State<_ReviewDialog> {
+  final _form = GlobalKey<FormState>();
+  int? _selectedRating;
+  String _comment = '';
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.rating == null ? 'Tulis ulasan' : 'Edit ulasan'),
+      scrollable: true,
+      content: Form(
+        key: _form,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(widget.foodName,
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 12),
+            FormField<int>(
+              initialValue: widget.rating,
+              validator: (value) =>
+                  value == null ? 'Pilih jumlah bintang.' : null,
+              onSaved: (value) => _selectedRating = value,
+              builder: (field) => Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Penilaian'),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (var value = 1; value <= 5; value++)
+                        ChoiceChip(
+                          label: Text('$value bintang'),
+                          selected: field.value == value,
+                          onSelected: (selected) =>
+                              field.didChange(selected ? value : null),
+                        ),
+                    ],
+                  ),
+                  if (field.hasError)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(field.errorText!,
+                          style: TextStyle(
+                              color: Theme.of(context).colorScheme.error)),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              initialValue: widget.comment,
+              decoration: const InputDecoration(labelText: 'Komentar'),
+              minLines: 2,
+              maxLines: 4,
+              maxLength: 500,
+              onSaved: (value) => _comment = value?.trim() ?? '',
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Kembali'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final state = _form.currentState!;
+            if (!state.validate()) return;
+            state.save();
+            Navigator.of(context).pop((_selectedRating!, _comment));
+          },
+          child: const Text('Simpan ulasan'),
+        ),
+      ],
+    );
+  }
+}
+
+Future<String?> _askForReason(
+  BuildContext context, {
+  required String title,
+  required String message,
+  required String label,
+  required String hint,
+  required String action,
+}) {
+  final form = GlobalKey<FormState>();
+  var reason = '';
+  return showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(title),
+      scrollable: true,
+      content: Form(
+        key: form,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(message),
+            const SizedBox(height: 12),
+            TextFormField(
+              decoration: InputDecoration(labelText: label, hintText: hint),
+              minLines: 2,
+              maxLines: 4,
+              maxLength: 500,
+              validator: (value) => (value?.trim().characters.length ?? 0) < 10
+                  ? 'Jelaskan alasannya dalam minimal 10 karakter.'
+                  : null,
+              onSaved: (value) => reason = value!.trim(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Kembali'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final state = form.currentState!;
+            if (!state.validate()) return;
+            state.save();
+            Navigator.of(context).pop(reason);
+          },
+          child: Text(action),
+        ),
+      ],
+    ),
+  );
 }
 
 class DonationHistoryPage extends StatefulWidget {
@@ -531,6 +968,7 @@ class _DonationHistoryPageState extends _RecordsState<DonationHistoryPage> {
         error: error,
         status: _status,
         statuses: const ['pending', 'approved', 'rejected', 'cancelled'],
+        matchesStatus: (row, status) => row['status'] == status,
         onStatus: (value) => setState(() => _status = value),
         onRefresh: reload,
         empty: 'Belum ada donasi.',
@@ -1187,7 +1625,7 @@ class HelpPage extends StatelessWidget {
       ),
       (
         'Bagaimana membatalkan pesanan?',
-        'Buka Riwayat pesanan dan pilih Batalkan pada pesanan berstatus Menunggu. Pesanan yang sudah selesai atau dibatalkan tidak dapat diubah kembali. Stok dikembalikan saat pembatalan berhasil.'
+        'Buka Riwayat pesanan, pilih Ajukan pembatalan pada pesanan yang masih menunggu, lalu tulis alasannya. Pantau hasil pengajuan di riwayat. Stok dikembalikan setelah admin menyetujui pembatalan.'
       ),
       (
         'Mengapa donasi saya belum tampil?',
@@ -1251,7 +1689,7 @@ class HelpPage extends StatelessWidget {
   }
 }
 
-class _HistoryBody extends StatelessWidget {
+class _HistoryBody<T> extends StatelessWidget {
   const _HistoryBody({
     required this.rows,
     required this.loading,
@@ -1259,31 +1697,34 @@ class _HistoryBody extends StatelessWidget {
     required this.error,
     required this.status,
     required this.statuses,
+    required this.matchesStatus,
     required this.onStatus,
     required this.onRefresh,
     required this.empty,
     required this.buildRecord,
   });
 
-  final List<Map<String, dynamic>> rows;
+  final List<T> rows;
   final bool loading;
   final bool busy;
   final String? error;
   final String status;
   final List<String> statuses;
+  final bool Function(T row, String status) matchesStatus;
   final ValueChanged<String> onStatus;
   final Future<void> Function() onRefresh;
   final String empty;
-  final Widget Function(Map<String, dynamic>) buildRecord;
+  final Widget Function(T row) buildRecord;
 
   @override
   Widget build(BuildContext context) {
     final filtered = rows
-        .where((row) => status == 'all' || row['status'] == status)
+        .where((row) => status == 'all' || matchesStatus(row, status))
         .toList();
     return Column(
       children: [
-        Padding(
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
           child: Wrap(
             spacing: 8,
@@ -1341,11 +1782,13 @@ class _RecordCard extends StatelessWidget {
       required this.subtitle,
       required this.onDetails,
       required this.actions,
+      this.statusDetails,
       this.explanation});
   final Map<String, dynamic> row;
   final String subtitle;
   final VoidCallback onDetails;
   final List<Widget> actions;
+  final Widget? statusDetails;
   final String? explanation;
 
   @override
@@ -1379,6 +1822,10 @@ class _RecordCard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           _StatusBadge(status: row['status']?.toString() ?? ''),
+          if (statusDetails != null) ...[
+            const SizedBox(height: 8),
+            statusDetails!,
+          ],
           if (explanation != null) ...[
             const SizedBox(height: 8),
             Text(explanation!),
@@ -1413,6 +1860,7 @@ class _StatusBadge extends StatelessWidget {
         color = theme.darkGreen;
         background = theme.paleGreen;
       case 'pending':
+      case 'cancellation_pending':
         color = const Color(0xFF784B00);
         background = const Color(0xFFFFF0CE);
       default:
@@ -1708,6 +2156,8 @@ String _statusLabel(String status) => switch (status) {
       'approved' => 'Disetujui',
       'rejected' => 'Ditolak',
       'cancelled' => 'Dibatalkan',
+      'cancellation_pending' => 'Menunggu persetujuan',
+      'cancellation_rejected' => 'Pembatalan ditolak',
       _ => 'Status tidak dikenal',
     };
 

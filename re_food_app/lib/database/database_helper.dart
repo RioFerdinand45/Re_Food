@@ -34,7 +34,7 @@ class DatabaseHelper {
 
     final db = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -114,6 +114,7 @@ class DatabaseHelper {
     ''');
 
     await _createV4Schema(db);
+    await _createV5Schema(db);
     await _seedFoods(db);
   }
 
@@ -163,6 +164,7 @@ class DatabaseHelper {
           food_location_snapshot = COALESCE((SELECT location FROM foods WHERE id = food_id), '')
       ''');
     }
+    if (oldVersion < 5) await _createV5Schema(db);
   }
 
   Future<void> _createV4Schema(DatabaseExecutor db) async {
@@ -200,6 +202,52 @@ class DatabaseHelper {
     ]) {
       await db.execute('ALTER TABLE transactions ADD COLUMN $column TEXT');
     }
+  }
+
+  Future<void> _createV5Schema(DatabaseExecutor db) async {
+    // A checkout uses its first transaction as the order ID. Existing rows
+    // and direct orders are already single-item orders and keep their IDs.
+    await db.execute('''
+      ALTER TABLE transactions ADD COLUMN checkout_id INTEGER
+        REFERENCES transactions(id)
+    ''');
+    await db.execute('CREATE INDEX transactions_checkout '
+        'ON transactions(checkout_id)');
+    await db.execute('''
+      CREATE TABLE cart_items (
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        food_id INTEGER NOT NULL REFERENCES foods(id) ON DELETE CASCADE,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        PRIMARY KEY (user_id, food_id)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE order_cancellations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER NOT NULL REFERENCES transactions(id),
+        reason TEXT NOT NULL CHECK (length(reason) BETWEEN 10 AND 500),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'approved', 'rejected')),
+        requested_at TEXT NOT NULL,
+        decided_at TEXT,
+        admin_id INTEGER REFERENCES users(id),
+        admin_note TEXT
+      )
+    ''');
+    await db.execute('CREATE INDEX cancellations_order '
+        'ON order_cancellations(order_id, id)');
+    await db.execute('CREATE UNIQUE INDEX one_pending_cancellation '
+        "ON order_cancellations(order_id) WHERE status = 'pending'");
+    await db.execute('''
+      CREATE TABLE food_reviews (
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        food_id INTEGER NOT NULL REFERENCES foods(id),
+        rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        comment TEXT NOT NULL CHECK (length(comment) <= 500),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (food_id, user_id)
+      )
+    ''');
   }
 
   // Data makanan awal untuk pengujian aplikasi.
@@ -665,24 +713,7 @@ class DatabaseHelper {
   }
 
   // Mengambil seluruh transaksi untuk Admin.
-  Future<List<Map<String, dynamic>>> getAdminTransactions() async {
-    final db = await database;
-
-    return db.rawQuery('''
-    SELECT
-      transactions.*,
-      users.name AS user_name,
-      users.email AS user_email,
-      COALESCE(transactions.food_name_snapshot, foods.name) AS food_name,
-      COALESCE(transactions.food_image_snapshot, foods.image) AS food_image,
-      COALESCE(transactions.food_seller_snapshot, foods.seller) AS food_seller,
-      COALESCE(transactions.food_location_snapshot, foods.location) AS food_location
-    FROM transactions
-    INNER JOIN users ON users.id = transactions.user_id
-    LEFT JOIN foods ON foods.id = transactions.food_id
-    ORDER BY transactions.id DESC
-  ''');
-  }
+  Future<List<Map<String, dynamic>>> getAdminTransactions() => _getOrderRows();
 
   // Mengambil seluruh donasi untuk Admin.
   Future<List<Map<String, dynamic>>> getAdminDonations() async {
@@ -774,9 +805,9 @@ class DatabaseHelper {
       "SELECT COUNT(*) AS total FROM foods",
     );
 
-    final transactions = await db.rawQuery(
-      "SELECT COUNT(*) AS total FROM transactions",
-    );
+    final transactions = await db.rawQuery('''
+      SELECT COUNT(*) AS total FROM transactions WHERE checkout_id IS NULL
+    ''');
 
     final donations = await db.rawQuery(
       "SELECT COUNT(*) AS total FROM donations",
@@ -1062,121 +1093,410 @@ class DatabaseHelper {
   ''', [userId]);
   }
 
-  // Membuat transaksi pemesanan.
+  Future<List<Map<String, dynamic>>> getCart(int userId) async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT foods.id, foods.name, foods.image, foods.seller, foods.price,
+        foods.stock, foods.status, foods.expiry_date, cart_items.quantity
+      FROM cart_items JOIN foods ON foods.id = cart_items.food_id
+      WHERE cart_items.user_id = ?
+      ORDER BY foods.id
+    ''', [userId]);
+    return [
+      for (final row in rows)
+        {
+          ...row,
+          'is_available':
+              row['status'] == 'available' && _isUnexpired(row['expiry_date']),
+        },
+    ];
+  }
+
+  Future<void> addToCart({
+    required int userId,
+    required int foodId,
+    required int quantity,
+  }) async {
+    if (quantity <= 0) throw StateError('Jumlah porsi harus lebih dari nol.');
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('cart_items',
+          columns: ['quantity'],
+          where: 'user_id = ? AND food_id = ?',
+          whereArgs: [userId, foodId]);
+      final current = rows.isEmpty ? 0 : rows.single['quantity'] as int;
+      final total = current + quantity;
+      await _orderableFood(txn, foodId, total);
+      await txn.insert(
+        'cart_items',
+        {'user_id': userId, 'food_id': foodId, 'quantity': total},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+  }
+
+  Future<void> setCartQuantity({
+    required int userId,
+    required int foodId,
+    required int quantity,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      const where = 'user_id = ? AND food_id = ?';
+      final args = [userId, foodId];
+      if (quantity == 0) {
+        await txn.delete('cart_items', where: where, whereArgs: args);
+        return;
+      }
+      await _orderableFood(txn, foodId, quantity);
+      final changed = await txn.update('cart_items', {'quantity': quantity},
+          where: where, whereArgs: args);
+      if (changed == 0) throw StateError('Menu sudah dihapus dari keranjang.');
+    });
+  }
+
+  Future<int> checkoutCart(
+    int userId, {
+    Map<int, int>? expectedQuantities,
+    double? expectedTotal,
+  }) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final rows = await txn.query('cart_items',
+          where: 'user_id = ?', whereArgs: [userId], orderBy: 'food_id');
+      if (rows.isEmpty) throw StateError('Keranjang masih kosong.');
+      final quantities = {
+        for (final row in rows) row['food_id'] as int: row['quantity'] as int,
+      };
+      if (expectedQuantities != null &&
+          !mapEquals(expectedQuantities, quantities)) {
+        throw StateError('Isi keranjang berubah. Periksa kembali pesanannya.');
+      }
+
+      final items = <({Map<String, Object?> food, int quantity})>[];
+      var total = 0.0;
+      for (final entry in quantities.entries) {
+        final food = await _orderableFood(txn, entry.key, entry.value);
+        items.add((food: food, quantity: entry.value));
+        total += (food['price'] as num) * entry.value;
+      }
+      if (expectedTotal != null && (total - expectedTotal).abs() > 0.000001) {
+        throw StateError('Harga menu berubah. Periksa kembali totalnya.');
+      }
+
+      final createdAt = DateTime.now().toIso8601String();
+      int? orderId;
+      for (final item in items) {
+        final itemId = await _insertOrderItem(
+          txn,
+          userId: userId,
+          food: item.food,
+          quantity: item.quantity,
+          createdAt: createdAt,
+          checkoutId: orderId,
+        );
+        orderId ??= itemId;
+      }
+      await txn.delete('cart_items', where: 'user_id = ?', whereArgs: [userId]);
+      return orderId!;
+    });
+  }
+
   Future<int> createTransaction({
     required int userId,
     required int foodId,
     required int quantity,
   }) async {
     final db = await database;
-
     return db.transaction((txn) async {
-      final foods = await txn.query(
-        'foods',
-        where: 'id = ? AND status = ?',
-        whereArgs: [foodId, 'available'],
-        limit: 1,
+      final food = await _orderableFood(txn, foodId, quantity);
+      return _insertOrderItem(
+        txn,
+        userId: userId,
+        food: food,
+        quantity: quantity,
+        createdAt: DateTime.now().toIso8601String(),
       );
-
-      if (foods.isEmpty) {
-        throw Exception('Makanan tidak tersedia.');
-      }
-
-      final food = foods.first;
-      final stock = food['stock'] as int;
-      final price = (food['price'] as num).toDouble();
-
-      if (!_isUnexpired(food['expiry_date'])) {
-        throw StateError('Makanan sudah kedaluwarsa.');
-      }
-
-      if (quantity <= 0 || quantity > stock) {
-        throw Exception('Jumlah makanan melebihi stok.');
-      }
-
-      final totalPrice = price * quantity;
-
-      final transactionId = await txn.insert('transactions', {
-        'user_id': userId,
-        'food_id': foodId,
-        'quantity': quantity,
-        'total_price': totalPrice,
-        'status': 'pending',
-        'created_at': DateTime.now().toIso8601String(),
-        'food_name_snapshot': food['name'],
-        'food_image_snapshot': food['image'] ?? '',
-        'food_seller_snapshot': food['seller'] ?? '',
-        'food_location_snapshot': food['location'] ?? '',
-      });
-
-      final remainingStock = stock - quantity;
-
-      await txn.update(
-        'foods',
-        {
-          'stock': remainingStock,
-          'status': remainingStock == 0 ? 'sold_out' : 'available',
-        },
-        where: 'id = ?',
-        whereArgs: [foodId],
-      );
-
-      return transactionId;
     });
   }
 
-  Future<void> updateTransactionStatus({
-    required int transactionId,
-    required String status,
-    int? userId,
+  Future<Map<String, Object?>> _orderableFood(
+    DatabaseExecutor db,
+    int foodId,
+    int quantity,
+  ) async {
+    final rows = await db.query('foods', where: 'id = ?', whereArgs: [foodId]);
+    if (rows.isEmpty) throw StateError('Menu sudah dihapus.');
+    final food = rows.single;
+    final name = food['name'];
+    if (food['status'] != 'available') {
+      throw StateError('$name tidak tersedia.');
+    }
+    if (!_isUnexpired(food['expiry_date'])) {
+      throw StateError('$name sudah kedaluwarsa.');
+    }
+    final stock = food['stock'] as int;
+    if (quantity <= 0 || quantity > stock) {
+      throw Exception('Pilih 1 sampai $stock porsi untuk $name.');
+    }
+    return food;
+  }
+
+  Future<int> _insertOrderItem(
+    DatabaseExecutor db, {
+    required int userId,
+    required Map<String, Object?> food,
+    required int quantity,
+    required String createdAt,
+    int? checkoutId,
   }) async {
-    if (!['completed', 'cancelled'].contains(status)) {
-      throw ArgumentError('Status transaksi tidak valid.');
+    final id = await db.insert('transactions', {
+      'user_id': userId,
+      'food_id': food['id'],
+      'checkout_id': checkoutId,
+      'quantity': quantity,
+      'total_price': (food['price'] as num) * quantity,
+      'status': 'pending',
+      'created_at': createdAt,
+      'food_name_snapshot': food['name'],
+      'food_image_snapshot': food['image'] ?? '',
+      'food_seller_snapshot': food['seller'] ?? '',
+      'food_location_snapshot': food['location'] ?? '',
+    });
+    final remainingStock = (food['stock'] as int) - quantity;
+    await db.update(
+      'foods',
+      {
+        'stock': remainingStock,
+        'status': remainingStock == 0 ? 'sold_out' : 'available',
+      },
+      where: 'id = ?',
+      whereArgs: [food['id']],
+    );
+    return id;
+  }
+
+  Future<void> requestOrderCancellation({
+    required int orderId,
+    required int userId,
+    required String reason,
+  }) async {
+    final description = reason.trim();
+    _validateCancellationReason(description);
+    final db = await database;
+    await db.transaction((txn) async {
+      final order = await _requireOrder(txn, orderId);
+      if (order['user_id'] != userId) {
+        throw StateError('Pesanan bukan milik pengguna.');
+      }
+      if (order['status'] != 'pending') {
+        throw StateError('Pesanan sudah diproses.');
+      }
+      if (await _hasPendingCancellation(txn, orderId)) {
+        throw StateError('Pengajuan pembatalan masih menunggu admin.');
+      }
+      await txn.insert('order_cancellations', {
+        'order_id': orderId,
+        'reason': description,
+        'requested_at': DateTime.now().toIso8601String(),
+      });
+    });
+  }
+
+  Future<void> decideOrderCancellation({
+    required int orderId,
+    required int requestId,
+    required int adminId,
+    required bool approve,
+    String? note,
+  }) async {
+    final explanation = note?.trim() ?? '';
+    if (!approve) _validateCancellationReason(explanation);
+    if (explanation.runes.length > 500) {
+      throw StateError('Catatan maksimal 500 karakter.');
     }
     final db = await database;
     await db.transaction((txn) async {
-      final rows = await txn.query('transactions',
-          where: 'id = ?', whereArgs: [transactionId], limit: 1);
-      if (rows.isEmpty) throw StateError('Transaksi tidak ditemukan.');
-      final record = rows.first;
-      if (userId != null && record['user_id'] != userId) {
-        throw StateError('Transaksi bukan milik pengguna.');
+      await _requireAdmin(txn, adminId);
+      final order = await _requireOrder(txn, orderId);
+      final requests = await txn.query('order_cancellations',
+          where: 'order_id = ?',
+          whereArgs: [orderId],
+          orderBy: 'id DESC',
+          limit: 1);
+      if (requests.isEmpty || requests.single['id'] != requestId) {
+        throw StateError('Pengajuan sudah berubah. Muat ulang pesanan.');
       }
-      if (record['status'] != 'pending') {
-        if (record['status'] == status) return;
-        throw StateError('Transaksi sudah diproses sebelumnya.');
+      final decision = approve ? 'approved' : 'rejected';
+      final current = requests.single['status'];
+      if (current == decision) return;
+      if (current != 'pending' || order['status'] != 'pending') {
+        throw StateError('Pengajuan sudah diproses.');
       }
-      final changed = await txn.update('transactions', {'status': status},
-          where: 'id = ? AND status = ?',
-          whereArgs: [transactionId, 'pending']);
-      if (status == 'cancelled' && changed == 1) {
-        await txn.rawUpdate('''
-          UPDATE foods SET stock = stock + ?,
-            status = CASE WHEN status = 'sold_out' THEN 'available' ELSE status END
-          WHERE id = ?
-        ''', [record['quantity'], record['food_id']]);
+      if (approve) {
+        final items = await txn.query('transactions',
+            columns: ['food_id', 'quantity'],
+            where: 'id = ? OR checkout_id = ?',
+            whereArgs: [orderId, orderId]);
+        for (final item in items) {
+          await txn.rawUpdate('''
+            UPDATE foods SET stock = stock + ?,
+              status = CASE WHEN status = 'sold_out' THEN 'available' ELSE status END
+            WHERE id = ?
+          ''', [item['quantity'], item['food_id']]);
+        }
+        await _setOrderStatus(txn, orderId, 'cancelled');
       }
+      await txn.update(
+        'order_cancellations',
+        {
+          'status': decision,
+          'admin_id': adminId,
+          'admin_note': explanation.isEmpty ? null : explanation,
+          'decided_at': DateTime.now().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [requestId],
+      );
     });
   }
 
-  // Mengambil riwayat transaksi pengguna.
-  Future<List<Map<String, dynamic>>> getTransactions(
-    int userId,
-  ) async {
+  Future<void> completeOrder({
+    required int orderId,
+    required int adminId,
+  }) async {
     final db = await database;
+    await db.transaction((txn) async {
+      await _requireAdmin(txn, adminId);
+      final order = await _requireOrder(txn, orderId);
+      if (order['status'] == 'completed') return;
+      if (order['status'] != 'pending') {
+        throw StateError('Pesanan sudah dibatalkan.');
+      }
+      if (await _hasPendingCancellation(txn, orderId)) {
+        throw StateError('Putuskan pengajuan pembatalan terlebih dahulu.');
+      }
+      await _setOrderStatus(txn, orderId, 'completed');
+    });
+  }
 
+  Future<Map<String, Object?>> _requireOrder(
+      DatabaseExecutor db, int id) async {
+    final rows = await db.query('transactions',
+        columns: ['user_id', 'status'],
+        where: 'id = ? AND checkout_id IS NULL',
+        whereArgs: [id]);
+    if (rows.isEmpty) throw StateError('Pesanan tidak ditemukan.');
+    return rows.single;
+  }
+
+  Future<void> _requireAdmin(DatabaseExecutor db, int id) async {
+    final user = await _getUser(db, id);
+    if (user?['role'] != 'admin') {
+      throw StateError('Tindakan ini hanya bisa dilakukan admin.');
+    }
+  }
+
+  Future<bool> _hasPendingCancellation(DatabaseExecutor db, int id) async {
+    final rows = await db.query('order_cancellations',
+        columns: ['id'],
+        where: "order_id = ? AND status = 'pending'",
+        whereArgs: [id],
+        limit: 1);
+    return rows.isNotEmpty;
+  }
+
+  Future<void> _setOrderStatus(
+      DatabaseExecutor db, int orderId, String status) async {
+    await db.update('transactions', {'status': status},
+        where: 'id = ? OR checkout_id = ?', whereArgs: [orderId, orderId]);
+  }
+
+  void _validateCancellationReason(String reason) {
+    final count = reason.runes.length;
+    if (count < 10 || count > 500) {
+      throw StateError('Tuliskan alasan yang jelas, 10 sampai 500 karakter.');
+    }
+  }
+
+  Future<void> saveFoodReview({
+    required int transactionId,
+    required int userId,
+    required int rating,
+    required String comment,
+  }) async {
+    final text = comment.trim();
+    if (rating < 1 || rating > 5 || text.runes.length > 500) {
+      throw StateError('Pilih 1 sampai 5 bintang dan maksimal 500 karakter.');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final order =
+          await _ownedRecord(txn, 'transactions', transactionId, userId);
+      if (order['status'] != 'completed') {
+        throw StateError('Ulasan hanya bisa ditulis untuk pesanan selesai.');
+      }
+      await txn.insert(
+        'food_reviews',
+        {
+          'user_id': userId,
+          'food_id': order['food_id'],
+          'rating': rating,
+          'comment': text,
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getFoodReviews(int foodId) async {
+    final db = await database;
+    return db.rawQuery('''
+      SELECT users.name AS reviewer_name, food_reviews.rating,
+        food_reviews.comment, food_reviews.updated_at
+      FROM food_reviews JOIN users ON users.id = food_reviews.user_id
+      WHERE food_reviews.food_id = ?
+      ORDER BY food_reviews.updated_at DESC, food_reviews.user_id
+    ''', [foodId]);
+  }
+
+  Future<List<Map<String, dynamic>>> getTransactions(int userId) =>
+      _getOrderRows(userId: userId);
+
+  Future<List<Map<String, dynamic>>> _getOrderRows({int? userId}) async {
+    final db = await database;
+    final filter = userId == null ? '' : 'WHERE transactions.user_id = ?';
     return db.rawQuery('''
     SELECT
       transactions.*,
+      users.name AS user_name,
+      users.email AS user_email,
       COALESCE(transactions.food_name_snapshot, foods.name) AS food_name,
       COALESCE(transactions.food_image_snapshot, foods.image) AS food_image,
       COALESCE(transactions.food_seller_snapshot, foods.seller) AS food_seller,
-      COALESCE(transactions.food_location_snapshot, foods.location) AS food_location
+      COALESCE(transactions.food_location_snapshot, foods.location) AS food_location,
+      cancellation.id AS cancellation_id,
+      cancellation.status AS cancellation_status,
+      cancellation.reason AS cancellation_reason,
+      cancellation.admin_note AS cancellation_admin_note,
+      cancellation.requested_at AS cancellation_requested_at,
+      cancellation.decided_at AS cancellation_decided_at,
+      food_reviews.rating AS review_rating,
+      food_reviews.comment AS review_comment
     FROM transactions
+    JOIN users ON users.id = transactions.user_id
     LEFT JOIN foods ON foods.id = transactions.food_id
-    WHERE transactions.user_id = ?
+    LEFT JOIN order_cancellations AS cancellation ON cancellation.id = (
+      SELECT id FROM order_cancellations
+      WHERE order_id = COALESCE(transactions.checkout_id, transactions.id)
+      ORDER BY id DESC LIMIT 1
+    )
+    LEFT JOIN food_reviews ON food_reviews.user_id = transactions.user_id
+      AND food_reviews.food_id = transactions.food_id
+    $filter
     ORDER BY transactions.id DESC
-  ''', [userId]);
+  ''', [if (userId != null) userId]);
   }
 
   // Memeriksa seluruh tabel database.
@@ -1198,6 +1518,9 @@ class DatabaseHelper {
         'addresses',
         'user_settings',
         'app_settings',
+        'cart_items',
+        'order_cancellations',
+        'food_reviews',
       ].every(tables.contains);
     } catch (e) {
       debugPrint('Pemeriksaan database gagal: $e');
